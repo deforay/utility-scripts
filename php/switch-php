@@ -6,7 +6,13 @@
 # Usage:
 # sudo switch-php 8.2
 # sudo switch-php 8.3 --force
-# sudo switch-php 8.4 --fpm     # also install php-fpm (opt-in; never pulled in implicitly)
+# sudo switch-php 8.4 --fpm      # Apache runs PHP through PHP-FPM (mpm_event)
+# sudo switch-php 8.4 --mod-php  # Apache runs PHP as mod_php (mpm_prefork)
+#
+# How Apache runs PHP: --fpm or --mod-php sets it. Without either, the server
+# keeps the one it has. A server with no PHP in Apache yet gets mod_php.
+# --fpm removes libapache2-mod-php once a test page runs through PHP-FPM. If the
+# test page fails, Apache goes back to mod_php.
 #
 # Robust PHP Switcher for Ubuntu
 # Idempotent, Resilient, and Safe
@@ -75,6 +81,15 @@ fatal_mod_php_unavailable() {
     fatal "Apache is installed and this script uses mod_php, but package ${package_name} is not available from apt on Ubuntu ${ubuntu_release}. PHP ${version} cannot be activated with mod_php on this host using the current repositories. Upgrade Ubuntu or provide a repository/build that includes ${package_name}."
 }
 
+fatal_fpm_unavailable() {
+    local version="$1"
+    local package_name="php${version}-fpm"
+    local ubuntu_release
+    ubuntu_release=$(get_ubuntu_release)
+
+    fatal "PHP-FPM was chosen, but package ${package_name} is not available from apt on Ubuntu ${ubuntu_release}. Nothing was changed in Apache. Check the PHP repository with: apt-cache policy ${package_name}"
+}
+
 # Retry wrapper for network/lock sensitive commands
 run_with_retry() {
     local n=1
@@ -110,7 +125,7 @@ flock -n 200 || fatal "Another instance is already running."
 
 if [[ $# -lt 1 ]]; then
     echo "Usage: $0 <php-version> [options]"
-    echo "Options: --force | --no-update | --fast | --fpm"
+    echo "Options: --force | --no-update | --fast | --fpm | --mod-php"
     echo "Example: $0 8.2 --force"
     exit 1
 fi
@@ -121,7 +136,7 @@ shift
 FORCE_MODE=false
 SKIP_UPDATE=false
 FAST_MODE=false
-WANT_FPM=false
+REQUESTED_HANDLER=""
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -131,7 +146,8 @@ while [[ $# -gt 0 ]]; do
             FAST_MODE=true
             SKIP_UPDATE=true
             ;;
-        --fpm) WANT_FPM=true ;;
+        --fpm) REQUESTED_HANDLER=fpm ;;
+        --mod-php) REQUESTED_HANDLER=mod_php ;;
         *) warn "Unknown option: $1" ;;
     esac
     shift
@@ -141,7 +157,32 @@ if [[ "$FAST_MODE" == "true" ]]; then
     info "Fast mode enabled: skipping apt update and optional extensions."
 fi
 
-info "Starting PHP Switch to version: $PHP_VERSION"
+# How Apache runs PHP now: mod_php, fpm, or none. An enabled php<ver>.load
+# means mod_php. An enabled php<ver>-fpm conf means fpm. A server with both
+# (set up by hand, or by an older switch-php --fpm) reports mod_php, so a run
+# without a flag treats it as it always did: mod_php stays, and its FPM confs
+# are left as they are. The same function is in lamp-setup.sh.
+current_web_handler() {
+    local f
+    for f in /etc/apache2/mods-enabled/php*.load; do
+        [[ -e "$f" ]] && { echo mod_php; return; }
+    done
+    for f in /etc/apache2/conf-enabled/php*-fpm.conf; do
+        [[ -e "$f" ]] && { echo fpm; return; }
+    done
+    echo none
+}
+
+CURRENT_HANDLER=$(current_web_handler)
+if [[ -n "$REQUESTED_HANDLER" ]]; then
+    WEB_HANDLER="$REQUESTED_HANDLER"
+elif [[ "$CURRENT_HANDLER" == "fpm" ]]; then
+    WEB_HANDLER=fpm
+else
+    WEB_HANDLER=mod_php
+fi
+
+info "Starting PHP Switch to version: $PHP_VERSION (Apache runs PHP as: ${WEB_HANDLER}, now: ${CURRENT_HANDLER})"
 
 # --- System Prep ---
 
@@ -327,8 +368,8 @@ install_php_packages() {
     # Depends on "libapache2-mod-php | php-cgi | php-fpm | php-litespeed", and
     # apt may satisfy that "or" by pulling in php-fpm — an unrequested SAPI that
     # then fails to configure on mod_php hosts and jams the whole apt run. We
-    # install exactly what's needed: cli + common here, mod_php below when
-    # Apache is present, the extension set later, and FPM only via --fpm.
+    # install exactly what's needed: cli + common here, then FPM or mod_php
+    # (mod_php only when Apache is present), and the extension set later.
     local critical_packages=(
         "php${version}-cli"
         "php${version}-common"
@@ -346,23 +387,19 @@ install_php_packages() {
         fatal "PHP ${version} is not available in apt on this host. packages.sury.org has no build for Ubuntu '${codename}' and the distro archive doesn't ship php${version}. Available distro PHP packages: ${distro_versions:-none}. Pick a version Ubuntu provides."
     fi
 
-    if is_apache_installed; then
-        # Apache installations require the matching mod_php package; make the failure explicit
-        # before apt-get emits a generic "Unable to locate package" message.
+    # Exactly one of FPM and mod_php is installed for this version. Each fails
+    # here with a clear message before apt-get emits a generic "Unable to
+    # locate package" one.
+    if [[ "$WEB_HANDLER" == "fpm" ]]; then
+        if ! is_package_available "php${version}-fpm"; then
+            fatal_fpm_unavailable "$version"
+        fi
+        critical_packages+=("php${version}-fpm")
+    elif is_apache_installed; then
         if ! is_package_available "$apache_module_package"; then
             fatal_mod_php_unavailable "$version"
         fi
         critical_packages+=("$apache_module_package")
-    fi
-
-    # FPM is opt-in only (--fpm). It is never pulled in implicitly.
-    if [[ "$WANT_FPM" == "true" ]]; then
-        if is_package_available "php${version}-fpm"; then
-            info "Including php${version}-fpm (requested via --fpm)."
-            critical_packages+=("php${version}-fpm")
-        else
-            warn "php${version}-fpm requested but not available in apt; skipping."
-        fi
     fi
 
     # Standard Extensions - usually required
@@ -727,15 +764,19 @@ configure_php_tuning "$PHP_VERSION"
 
 # --- Apache Switching ---
 
-switch_apache_module() {
-    local version="$1"
+# Usage: switch_apache_to_mod_php <version> <disable_fpm_confs: yes|no>
+switch_apache_to_mod_php() {
+    local version="$1" disable_fpm="$2"
 
-    if ! is_apache_installed; then
-        warn "Apache2 not installed, skipping module switch."
-        return
+    info "Switching Apache to PHP $version (mod_php)..."
+
+    # Apache reads conf-enabled/ after mods-enabled/, so an enabled php-fpm
+    # conf takes .php files away from mod_php. It is disabled when the run
+    # moves the server to mod_php. A run without a flag leaves it, as older
+    # switch-php did.
+    if [[ "$disable_fpm" == "yes" ]]; then
+        disable_fpm_confs_except ""
     fi
-
-    info "Switching Apache to PHP $version..."
 
     # Enable mpm_prefork FIRST (required for mod_php)
     # mod_php .load files won't be created if mpm_event/mpm_worker is active
@@ -802,14 +843,119 @@ switch_apache_module() {
     info "Apache PHP module php${version} enabled and verified."
 }
 
-switch_apache_module "$PHP_VERSION"
+# Disable every enabled php<ver>-fpm conf except php<keep>-fpm. Pass "" to
+# disable them all. Only the Apache conf is disabled: the FPM services keep
+# running, because other sites on the server may use them.
+disable_fpm_confs_except() {
+    local keep="$1" conf name
+    for conf in /etc/apache2/conf-enabled/php*-fpm.conf; do
+        [[ -e "$conf" ]] || continue
+        name=$(basename "$conf" .conf)
+        [[ -n "$keep" && "$name" == "php${keep}-fpm" ]] && continue
+        info "Disabling Apache config: $name"
+        a2disconf -q "$name" 2>/dev/null || true
+    done
+}
+
+# Start php<ver>-fpm, then wait for its socket. The Apache conf from the
+# package sends .php files to /run/php/php<ver>-fpm.sock.
+FPM_SOCKET_WAIT=15
+ensure_fpm_service() {
+    local version="$1"
+    local service="php${version}-fpm"
+    local socket="/run/php/php${version}-fpm.sock"
+    local waited=0
+
+    systemctl enable "$service" >/dev/null 2>&1 || true
+    if ! systemctl restart "$service"; then
+        systemctl status "$service" --no-pager 2>&1 | tail -n 15 || true
+        fatal "PHP-FPM (${service}) did not start. Apache was not changed. Check: journalctl -u ${service} -n 50"
+    fi
+
+    while [[ ! -S "$socket" && $waited -lt $FPM_SOCKET_WAIT ]]; do
+        sleep 1
+        waited=$((waited + 1))
+    done
+    if [[ ! -S "$socket" ]]; then
+        fatal "PHP-FPM (${service}) is running, but its socket ${socket} is missing after ${FPM_SOCKET_WAIT}s. Apache was not changed. Check the 'listen' line in /etc/php/${version}/fpm/pool.d/www.conf"
+    fi
+    info "PHP-FPM ${version} is running (${socket})."
+}
+
+switch_apache_to_fpm() {
+    local version="$1"
+    local fpm_conf="/etc/apache2/conf-available/php${version}-fpm.conf"
+    local mod conf
+
+    info "Switching Apache to PHP $version (PHP-FPM)..."
+
+    # The php<ver>-fpm package ships this conf. A deleted conffile is not
+    # restored by a plain reinstall.
+    if [[ ! -f "$fpm_conf" ]]; then
+        warn "Apache config for PHP-FPM not found: $fpm_conf. Reinstalling php${version}-fpm..."
+        run_with_retry apt-get install --reinstall -y -o Dpkg::Options::="--force-confmiss" "php${version}-fpm" || true
+        [[ -f "$fpm_conf" ]] || fatal "Apache config ${fpm_conf} is still missing after reinstalling php${version}-fpm. Apache was not changed."
+    fi
+
+    # mod_php does not load under mpm_event, so every PHP module goes first.
+    for mod in $(a2query -m 2>/dev/null | grep -oE '^php[0-9]+(\.[0-9]+)?' || true); do
+        info "Disabling Apache module: $mod"
+        a2dismod -f "$mod" 2>/dev/null || true
+    done
+
+    # A mod_php handler conf (the fallback verify_php_handler writes) would
+    # send .php files to a handler that no longer exists.
+    for conf in /etc/apache2/conf-enabled/php*-handler.conf; do
+        [[ -e "$conf" ]] || continue
+        info "Disabling Apache config: $(basename "$conf" .conf)"
+        a2disconf -q "$(basename "$conf" .conf)" 2>/dev/null || true
+    done
+
+    if ! a2query -m mpm_event >/dev/null 2>&1; then
+        info "Enabling mpm_event (used with PHP-FPM)..."
+        a2dismod -f mpm_prefork 2>/dev/null || true
+        a2dismod -f mpm_worker 2>/dev/null || true
+        a2enmod mpm_event || fatal "Failed to enable mpm_event."
+    fi
+
+    a2enmod proxy_fcgi setenvif || fatal "Failed to enable the Apache modules proxy_fcgi and setenvif."
+
+    disable_fpm_confs_except "$version"
+    a2enconf "php${version}-fpm" || fatal "Failed to enable Apache config php${version}-fpm."
+
+    info "Apache sends PHP to PHP-FPM ${version}."
+}
+
+switch_apache_handler() {
+    local version="$1"
+
+    if ! is_apache_installed; then
+        warn "Apache2 not installed, skipping module switch."
+        return
+    fi
+
+    if [[ "$WEB_HANDLER" == "fpm" ]]; then
+        switch_apache_to_fpm "$version"
+    elif [[ "$REQUESTED_HANDLER" == "mod_php" || "$CURRENT_HANDLER" == "fpm" ]]; then
+        switch_apache_to_mod_php "$version" yes
+    else
+        switch_apache_to_mod_php "$version" no
+    fi
+}
+
+if [[ "$WEB_HANDLER" == "fpm" ]]; then
+    ensure_fpm_service "$PHP_VERSION"
+fi
+switch_apache_handler "$PHP_VERSION"
 
 # --- PHP Handler Verification ---
 
 verify_php_handler() {
     local version="$1"
 
-    if ! is_apache_installed; then
+    # mod_php only. Under PHP-FPM the php<ver>-fpm conf is the handler, and
+    # the fallback below would send .php files to mod_php, which is not loaded.
+    if ! is_apache_installed || [[ "$WEB_HANDLER" == "fpm" ]]; then
         return
     fi
 
@@ -933,17 +1079,36 @@ restart_apache_safe() {
     info "Apache restarted successfully."
 }
 
-restart_apache_safe
+if ! restart_apache_safe; then
+    # The PHP-FPM config failed the Apache config test or the restart. The
+    # rollback defined below puts mod_php back so the sites keep working.
+    if [[ "$WEB_HANDLER" == "fpm" ]]; then
+        PHP_VERIFY=failed
+        ROLL_BACK_NOW=true
+    else
+        exit 1
+    fi
+fi
 
 # --- PHP Processing Verification ---
 
+# Result of verify_php_working: passed, failed, inconclusive or skipped.
+# Only "passed" lets the PHP-FPM switch remove mod_php.
+PHP_VERIFY=skipped
+
 verify_php_working() {
+    PHP_VERIFY=skipped
     if ! is_apache_installed; then
         return 0
     fi
     if ! command -v curl >/dev/null 2>&1; then
         warn "curl not available, skipping PHP processing verification."
         return 0
+    fi
+    if [[ "$WEB_HANDLER" == "fpm" ]] && ! systemctl is-active --quiet "php${PHP_VERSION}-fpm"; then
+        PHP_VERIFY=failed
+        error "PHP verification: FAILED - php${PHP_VERSION}-fpm is not running."
+        return 1
     fi
 
     # Test through a site Apache actually serves. Each candidate takes the port,
@@ -967,7 +1132,7 @@ verify_php_working() {
     ' /etc/apache2/sites-enabled/*.conf 2>/dev/null | tr -d '"' | awk '!seen[$0]++')
     candidates+=("80||/var/www/html")
 
-    local test_token="PHP_SWITCH_OK_$$" tried=0 last=""
+    local test_token="PHP_SWITCH_OK_$$" tried=0 last="" saw_503=""
     local entry port name root test_file url status_code response location_header body_file headers_file
     local -a curl_args
 
@@ -1005,23 +1170,41 @@ verify_php_working() {
         rm -f "$test_file" "$headers_file" "$body_file"
 
         if [[ "$response" == *"$test_token"* ]]; then
+            PHP_VERIFY=passed
             info "PHP verification: PASSED - PHP code is being processed correctly (${url}, web root ${root})."
             return 0
         elif [[ "$response" == *"<?php"* ]]; then
+            PHP_VERIFY=failed
             error "PHP verification: FAILED - PHP code is NOT being processed (${url})!"
             error "Apache is serving raw PHP source code instead of executing it."
             error "Possible causes:"
-            error "  1. PHP module not loaded (check: a2query -m | grep php)"
-            error "  2. Missing PHP handler in Apache config"
-            error "  3. MPM module conflict (mod_php requires mpm_prefork)"
+            if [[ "$WEB_HANDLER" == "fpm" ]]; then
+                error "  1. PHP-FPM config not enabled (check: a2query -c php${PHP_VERSION}-fpm)"
+                error "  2. proxy_fcgi not loaded (check: a2query -m proxy_fcgi)"
+            else
+                error "  1. PHP module not loaded (check: a2query -m | grep php)"
+                error "  2. Missing PHP handler in Apache config"
+                error "  3. MPM module conflict (mod_php requires mpm_prefork)"
+            fi
             return 1
+        elif [[ "$status_code" == "503" ]]; then
+            # Apache answers 503 when it cannot reach the PHP-FPM socket. A
+            # site can also answer 503 itself, so the other sites are still
+            # tried: one pass proves the handler works for all of them.
+            saw_503="$url"
         fi
         last="${url} (web root ${root}): HTTP ${status_code}${location_header:+, Location: ${location_header}}"
     done
 
     if [[ $tried -eq 0 ]]; then
         warn "PHP verification skipped: no enabled site has a writable DocumentRoot."
+    elif [[ "$WEB_HANDLER" == "fpm" && -n "$saw_503" ]]; then
+        PHP_VERIFY=failed
+        error "PHP verification: FAILED - Apache could not reach PHP-FPM (${saw_503}: HTTP 503)."
+        error "Check: systemctl status php${PHP_VERSION}-fpm, and the Apache error log."
+        return 1
     else
+        PHP_VERIFY=inconclusive
         warn "PHP verification: INCONCLUSIVE - no site returned the test page. Last attempt: ${last}."
         warn "Tip: check that a site serves PHP from its DocumentRoot on 127.0.0.1, then run: php -v; a2query -m | grep php"
     fi
@@ -1029,8 +1212,76 @@ verify_php_working() {
 }
 
 
-# Do not hard-fail the whole switch if the HTTP check fails; surface a warning instead.
-verify_php_working || warn "PHP HTTP verification failed; check web root/virtual host setup. See ${LOG_FILE} for details."
+installed_mod_php_packages() {
+    dpkg-query -W -f='${db:Status-Status} ${Package}\n' 'libapache2-mod-php*' 2>/dev/null |
+        awk '$1 == "installed" { print $2 }' || true
+}
+
+# Purge every libapache2-mod-php package, once PHP-FPM is proven to serve.
+# Left installed, a later apt run could configure it again, and the server
+# would have two PHPs to keep patched. Skipped when apt would also remove
+# another package that depends on one of them.
+remove_mod_php_packages() {
+    local -a pkgs=() others=()
+    mapfile -t pkgs < <(installed_mod_php_packages)
+    ((${#pkgs[@]} > 0)) || return 0
+
+    mapfile -t others < <(apt-get -s purge "${pkgs[@]}" 2>/dev/null |
+        awk '$1 == "Purg" || $1 == "Remv" { print $2 }' |
+        grep -vxF -f <(printf '%s\n' "${pkgs[@]}") || true)
+    if ((${#others[@]} > 0)); then
+        warn "mod_php is kept (disabled): removing it would also remove ${others[*]}."
+        return 0
+    fi
+
+    info "Removing mod_php, which PHP-FPM replaces: ${pkgs[*]}"
+    if ! run_with_retry apt-get purge -y "${pkgs[@]}"; then
+        warn "Could not remove ${pkgs[*]}. It stays disabled. Remove it later with: sudo apt-get purge ${pkgs[*]}"
+    fi
+}
+
+# PHP-FPM failed the test page. Go back to mod_php when it is still
+# installed, so the sites keep working, then stop with an error.
+roll_back_to_mod_php() {
+    if ! dpkg -s "libapache2-mod-php${PHP_VERSION}" >/dev/null 2>&1; then
+        fatal "Apache cannot run PHP through PHP-FPM, and mod_php is not installed to go back to. To use mod_php, run: sudo switch-php ${PHP_VERSION} --mod-php"
+    fi
+
+    warn "PHP-FPM did not pass the test page. Going back to mod_php..."
+    WEB_HANDLER=mod_php
+    switch_apache_to_mod_php "$PHP_VERSION" yes
+    verify_php_handler "$PHP_VERSION"
+    restart_apache_safe || true
+    verify_php_working || true
+    local sites="The test page works again under mod_php."
+    [[ "$PHP_VERIFY" == "passed" ]] || sites="Check that the sites work: the mod_php test page result was '${PHP_VERIFY}'."
+    fatal "PHP-FPM did not work, so Apache runs PHP ${PHP_VERSION} as mod_php again. ${sites} Nothing was removed. Fix the cause shown above, then run: sudo switch-php ${PHP_VERSION} --fpm"
+}
+
+finish_fpm_switch() {
+    case "$PHP_VERIFY" in
+        passed) remove_mod_php_packages ;;
+        failed) roll_back_to_mod_php ;;
+        *)
+            if [[ -n "$(installed_mod_php_packages)" ]]; then
+                warn "mod_php stays installed (disabled) until a test page passes through PHP-FPM."
+                warn "After you confirm a site works, remove it by running: sudo switch-php ${PHP_VERSION} --fpm"
+            fi
+            ;;
+    esac
+}
+
+# Do not hard-fail a mod_php switch if the HTTP check fails; surface a warning
+# instead. A PHP-FPM switch acts on the result.
+if [[ "${ROLL_BACK_NOW:-false}" == "true" ]]; then
+    roll_back_to_mod_php
+fi
+verify_php_working || true
+if [[ "$WEB_HANDLER" == "fpm" ]] && is_apache_installed; then
+    finish_fpm_switch
+elif [[ "$PHP_VERIFY" == "failed" ]]; then
+    warn "PHP HTTP verification failed; check web root/virtual host setup. See ${LOG_FILE} for details."
+fi
 
 # --- Final Report ---
 
@@ -1038,7 +1289,12 @@ info "--------------------------------------------------"
 info "PHP Switch Complete"
 info "Current CLI Version: $(php -r 'echo PHP_VERSION;')"
 if is_apache_installed; then
-    info "Apache Module: $(a2query -m | grep 'php' || echo 'None')"
+    info "Apache runs PHP as: $(current_web_handler)"
+    if [[ "$WEB_HANDLER" == "fpm" ]]; then
+        info "Apache PHP-FPM config: $(a2query -c 2>/dev/null | grep -oE '^php[0-9.]+-fpm' || echo 'None')"
+    else
+        info "Apache Module: $(a2query -m | grep 'php' || echo 'None')"
+    fi
 fi
 info "--------------------------------------------------"
 

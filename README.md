@@ -16,4 +16,12 @@ sudo chmod +x /usr/local/bin/switch-php
 ```bash
 sudo switch-php 7.4
 sudo switch-php 8.2
+sudo switch-php 8.4 --fpm
+sudo switch-php 8.4 --mod-php
 ```
+
+`--fpm` makes Apache run PHP through PHP-FPM with `mpm_event`. `--mod-php` makes Apache run PHP as mod_php with `mpm_prefork`. Without either flag, the server keeps how Apache runs PHP now. A server with no PHP in Apache yet gets mod_php.
+
+`--fpm` removes the `libapache2-mod-php` packages after a test page runs through PHP-FPM. If the test page fails, Apache goes back to mod_php.
+
+`lamp-setup.sh` accepts the same `--fpm` and `--mod-php` flags and passes them to switch-php.

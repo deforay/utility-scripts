@@ -8,6 +8,11 @@
 # ./lamp-setup.sh [PHP_VERSION]
 # ./lamp-setup.sh [PHP_VERSION] -f
 # ./lamp-setup.sh [PHP_VERSION] --force
+# ./lamp-setup.sh [PHP_VERSION] --fpm      # Apache runs PHP through PHP-FPM
+# ./lamp-setup.sh [PHP_VERSION] --mod-php  # Apache runs PHP as mod_php
+#
+# Without --fpm or --mod-php, a server keeps how Apache runs PHP now. A server
+# with no PHP in Apache yet gets mod_php. switch-php makes the change.
 
 #=============================================================================
 # UTILITY FUNCTIONS
@@ -450,14 +455,57 @@ apache_config_intact() {
         apache_required_modules_present
 }
 
-# mpm_prefork first: until an MPM is loaded every apache2ctl call errors.
-APACHE_REQUIRED_MODULES=(mpm_prefork rewrite headers deflate env)
+# The MPM is not in this list: ensure_apache_mpm picks it, and runs first,
+# because until an MPM is loaded every apache2ctl call errors.
+APACHE_REQUIRED_MODULES=(rewrite headers deflate env)
 
 apache_required_modules_present() {
     local module
-    for module in "${APACHE_REQUIRED_MODULES[@]}"; do
+    for module in mpm_prefork mpm_event "${APACHE_REQUIRED_MODULES[@]}"; do
         [[ -f "/etc/apache2/mods-available/${module}.load" ]] || return 1
     done
+}
+
+# How Apache runs PHP now: mod_php, fpm, or none. An enabled php<ver>.load
+# means mod_php. An enabled php<ver>-fpm conf means fpm. A server with both
+# reports mod_php, so a run without a flag keeps it as it always was.
+# The same function is in php/switch-php.
+current_web_handler() {
+    local f
+    for f in /etc/apache2/mods-enabled/php*.load; do
+        [[ -e "$f" ]] && { echo mod_php; return; }
+    done
+    for f in /etc/apache2/conf-enabled/php*-fpm.conf; do
+        [[ -e "$f" ]] && { echo fpm; return; }
+    done
+    echo none
+}
+
+# How Apache runs PHP after this run: mod_php or fpm. main() sets it.
+WEB_HANDLER=mod_php
+# --fpm or --mod-php from the command line, or empty. main() sets it.
+REQUESTED_HANDLER=""
+
+# Enable the MPM that matches WEB_HANDLER. mod_php needs mpm_prefork. PHP-FPM
+# uses mpm_event, but while mod_php is still enabled Apache does not start
+# under mpm_event. Then prefork stays, and switch-php changes both together.
+ensure_apache_mpm() {
+    local wanted=mpm_prefork other
+    if [[ "$WEB_HANDLER" == "fpm" && "$(current_web_handler)" != "mod_php" ]]; then
+        wanted=mpm_event
+    fi
+
+    if a2query -m "$wanted" >/dev/null 2>&1; then
+        print info "Apache module $wanted already enabled"
+        return 0
+    fi
+
+    print info "Enabling Apache module: $wanted"
+    for other in mpm_prefork mpm_event mpm_worker; do
+        [[ "$other" == "$wanted" ]] && continue
+        a2dismod -q -f "$other" >/dev/null 2>&1 || true
+    done
+    a2enmod -q "$wanted"
 }
 
 # Explain why Apache will not start, in terms an operator can act on, then exit.
@@ -537,10 +585,7 @@ install_apache() {
     fi
 
     # Check and configure modules (idempotent)
-    if apache2ctl -M 2>/dev/null | grep -q "mpm_event_module"; then
-        print info "Disabling mpm_event module..."
-        a2dismod mpm_event
-    fi
+    ensure_apache_mpm
 
     # Enable required modules if not already enabled
     local module
@@ -1126,10 +1171,15 @@ install_php() {
         if command -v php &>/dev/null; then
             current_version=$(php -v | head -n1 | grep -oP 'PHP \K[0-9]+\.[0-9]+')
             # Active is not enough: a wiped /etc/php leaves the right version
-            # with phar/mbstring/... unloaded, which switch-php repairs.
+            # with phar/mbstring/... unloaded, which switch-php repairs. And
+            # Apache must already run PHP the way a flag or PHP-FPM asks for.
+            # Without either, Apache is not checked, as in older versions.
             if [ "$current_version" == "$php_version" ] &&
+                { { [ -z "$REQUESTED_HANDLER" ] && [ "$WEB_HANDLER" == "mod_php" ]; } ||
+                    [ "$(current_web_handler)" == "$WEB_HANDLER" ]; } &&
+                { [ "$WEB_HANDLER" != "fpm" ] || systemctl is-active --quiet "php${php_version}-fpm"; } &&
                 php -r 'foreach (["phar","mbstring","curl","zip","mysqli","pdo_mysql","intl","gd","xml","bcmath","gmp","sqlite3","Zend OPcache"] as $e) { if (!extension_loaded($e)) exit(1); }' &>/dev/null; then
-                print info "PHP $php_version is already active with its required extensions"
+                print info "PHP $php_version is already active with its required extensions (Apache runs it as ${WEB_HANDLER})"
                 return 0
             fi
         fi
@@ -1153,13 +1203,34 @@ install_php() {
     fi
     rm -f "$switch_tmp"
 
+    # Pass a handler flag only when this run was given one, or the server runs
+    # PHP-FPM. Without one, switch-php runs exactly as older versions did:
+    # mod_php, and any PHP-FPM conf someone enabled by hand is left alone.
+    local -a switch_args=("$php_version")
+    if [ -n "$REQUESTED_HANDLER" ] || [ "$WEB_HANDLER" == "fpm" ]; then
+        if [ "$WEB_HANDLER" == "fpm" ]; then
+            switch_args+=(--fpm)
+        else
+            switch_args+=(--mod-php)
+        fi
+    fi
+
     # Run switch-php with or without force flag
     if [ "$force_flag" = "-f" ] || [ "$force_flag" = "--force" ]; then
-        print info "Switching to PHP $php_version (force mode)..."
-        switch-php $php_version --force
+        print info "Switching to PHP $php_version, run as ${WEB_HANDLER} (force mode)..."
+        switch-php "${switch_args[@]}" --force
     else
-        print info "Switching to PHP $php_version..."
-        switch-php $php_version
+        print info "Switching to PHP $php_version, run as ${WEB_HANDLER}..."
+        switch-php "${switch_args[@]}"
+    fi
+
+    # An older switch-php copy (kept when the download fails) ignores --fpm.
+    # Stop here rather than report success with Apache still on mod_php.
+    if ((${#switch_args[@]} > 1)) && [ "$(current_web_handler)" != "$WEB_HANDLER" ]; then
+        print error "Apache does not run PHP as ${WEB_HANDLER} after switch-php (it runs: $(current_web_handler))."
+        print info "Check the internet connection so the current switch-php can be downloaded, then run setup again."
+        log_action "switch-php left Apache on $(current_web_handler), wanted ${WEB_HANDLER}"
+        exit 1
     fi
 }
 
@@ -1315,23 +1386,38 @@ main() {
     # Parse arguments
     local PHP_VERSION=${1:-$(default_php_version_for_os)}
     local FORCE_FLAG=""
+    REQUESTED_HANDLER=""
 
-    # Check for force flag in any position
+    # Flags can be in any position
     for arg in "$@"; do
-        if [ "$arg" = "-f" ] || [ "$arg" = "--force" ]; then
-            FORCE_FLAG="--force"
-            print info "Force mode enabled: will reinstall PHP, extensions, Composer, and phpMyAdmin"
-            break
-        fi
+        case "$arg" in
+        -f | --force)
+            if [ -z "$FORCE_FLAG" ]; then
+                FORCE_FLAG="--force"
+                print info "Force mode enabled: will reinstall PHP, extensions, Composer, and phpMyAdmin"
+            fi
+            ;;
+        --fpm) REQUESTED_HANDLER=fpm ;;
+        --mod-php) REQUESTED_HANDLER=mod_php ;;
+        esac
     done
 
-    # If force flag is present and first arg is the flag, use the OS default.
-    if [ "$1" = "-f" ] || [ "$1" = "--force" ]; then
-        PHP_VERSION="$(default_php_version_for_os)"
+    # If the first arg is a flag, use the OS default.
+    case "${1:-}" in
+    -*) PHP_VERSION="$(default_php_version_for_os)" ;;
+    esac
+
+    # How Apache runs PHP: the flag, else what the server runs now, else mod_php.
+    if [ -n "$REQUESTED_HANDLER" ]; then
+        WEB_HANDLER="$REQUESTED_HANDLER"
+    elif [ "$(current_web_handler)" == "fpm" ]; then
+        WEB_HANDLER=fpm
+    else
+        WEB_HANDLER=mod_php
     fi
 
     print header "Starting LAMP Setup Script"
-    log_action "LAMP Setup started with PHP version: $PHP_VERSION (Force: ${FORCE_FLAG:-no})"
+    log_action "LAMP Setup started with PHP version: $PHP_VERSION (Force: ${FORCE_FLAG:-no}, Apache runs PHP as: ${WEB_HANDLER})"
 
     # Phase 1: Validation
     check_root_privileges
