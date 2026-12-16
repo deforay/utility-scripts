@@ -1481,20 +1481,44 @@ installed_mod_php_packages() {
         awk '$1 == "installed" { print $2 }' || true
 }
 
+pkg_is_installed() {
+    [[ "$(dpkg-query -W -f='${db:Status-Status}' "$1" 2>/dev/null)" == "installed" ]]
+}
+
 # Purge every libapache2-mod-php package, once PHP-FPM is proven to serve.
 # Left installed, a later apt run could configure it again, and the server
-# would have two PHPs to keep patched. Skipped when apt would also remove
-# another package that depends on one of them.
+# would have two PHPs to keep patched. The php<version> metapackage needs
+# one way to run PHP, so when mod_php is the only one it has, apt would
+# install php<version>-fpm in its place: a PHP-FPM nothing uses. That
+# metapackage goes with mod_php. Skipped when apt would also remove another
+# package, or install one.
 remove_mod_php_packages() {
-    local -a pkgs=() others=()
-    mapfile -t pkgs < <(installed_mod_php_packages)
-    ((${#pkgs[@]} > 0)) || return 0
+    local -a mods=() pkgs=() others=() installs=()
+    local pkg ver
+    mapfile -t mods < <(installed_mod_php_packages)
+    ((${#mods[@]} > 0)) || return 0
 
-    mapfile -t others < <(apt-get -s purge "${pkgs[@]}" 2>/dev/null |
-        awk '$1 == "Purg" || $1 == "Remv" { print $2 }' |
+    pkgs=("${mods[@]}")
+    for pkg in "${mods[@]}"; do
+        ver="${pkg#libapache2-mod-php}"
+        [[ "$ver" =~ ^[0-9]+\.[0-9]+$ ]] || continue
+        pkg_is_installed "php${ver}" || continue
+        pkg_is_installed "php${ver}-fpm" && continue
+        pkg_is_installed "php${ver}-cgi" && continue
+        pkgs+=("php${ver}")
+    done
+
+    local plan
+    plan="$(apt-get -s purge "${pkgs[@]}" 2>/dev/null || true)"
+    mapfile -t others < <(awk '$1 == "Purg" || $1 == "Remv" { print $2 }' <<<"$plan" |
         grep -vxF -f <(printf '%s\n' "${pkgs[@]}") || true)
+    mapfile -t installs < <(awk '$1 == "Inst" { print $2 }' <<<"$plan" || true)
     if ((${#others[@]} > 0)); then
         warn "mod_php is kept (disabled): removing it would also remove ${others[*]}."
+        return 0
+    fi
+    if ((${#installs[@]} > 0)); then
+        warn "mod_php is kept (disabled): removing it would install ${installs[*]}."
         return 0
     fi
 
