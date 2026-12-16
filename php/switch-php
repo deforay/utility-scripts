@@ -174,6 +174,16 @@ current_web_handler() {
 }
 
 CURRENT_HANDLER=$(current_web_handler)
+# The PHP-FPM version Apache uses now, when it runs PHP through PHP-FPM. A
+# failed switch to another version goes back to it.
+PREVIOUS_FPM_VERSION=""
+if [[ "$CURRENT_HANDLER" == "fpm" ]]; then
+    for f in /etc/apache2/conf-enabled/php*-fpm.conf; do
+        [[ -e "$f" ]] || continue
+        PREVIOUS_FPM_VERSION=$(basename "$f" .conf | sed -n 's/^php\([0-9][0-9]*\.[0-9][0-9]*\)-fpm$/\1/p')
+        [[ -n "$PREVIOUS_FPM_VERSION" ]] && break
+    done
+fi
 if [[ -n "$REQUESTED_HANDLER" ]]; then
     WEB_HANDLER="$REQUESTED_HANDLER"
 elif [[ "$CURRENT_HANDLER" == "fpm" ]]; then
@@ -1316,7 +1326,8 @@ restart_apache_safe() {
 
 if ! restart_apache_safe; then
     # The PHP-FPM config failed the Apache config test or the restart. The
-    # rollback defined below puts mod_php back so the sites keep working.
+    # rollback defined below puts back what ran before (the previous PHP-FPM
+    # version, or mod_php) so the sites keep working.
     if [[ "$WEB_HANDLER" == "fpm" ]]; then
         PHP_VERIFY=failed
         ROLL_BACK_NOW=true
@@ -1511,10 +1522,37 @@ roll_back_to_mod_php() {
     fatal "PHP-FPM did not work, so Apache runs PHP ${PHP_VERSION} as mod_php again. ${sites} Nothing was removed. Fix the cause shown above, then run: sudo switch-php ${PHP_VERSION} --fpm"
 }
 
+# A server that already ran PHP-FPM and failed the switch to another PHP-FPM
+# version goes back to the version it ran: its php-fpm is still installed, and
+# its mod_php was removed when it moved to PHP-FPM. Every other failed switch
+# goes back to mod_php.
+roll_back() {
+    if [[ -n "$PREVIOUS_FPM_VERSION" && "$PREVIOUS_FPM_VERSION" != "$PHP_VERSION" ]]; then
+        roll_back_to_previous_fpm
+    else
+        roll_back_to_mod_php
+    fi
+}
+
+roll_back_to_previous_fpm() {
+    local failed="$PHP_VERSION"
+    warn "PHP-FPM ${failed} did not pass the test page. Going back to PHP-FPM ${PREVIOUS_FPM_VERSION}..."
+    PHP_VERSION="$PREVIOUS_FPM_VERSION"
+    ensure_fpm_service "$PREVIOUS_FPM_VERSION"
+    disable_fpm_confs_except "$PREVIOUS_FPM_VERSION"
+    a2enconf -q "php${PREVIOUS_FPM_VERSION}-fpm" || true
+    update_alternatives "$PREVIOUS_FPM_VERSION"
+    restart_apache_safe || true
+    verify_php_working || true
+    local sites="The test page works again under PHP-FPM ${PREVIOUS_FPM_VERSION}."
+    [[ "$PHP_VERIFY" == "passed" ]] || sites="Check that the sites work: the test page result was '${PHP_VERIFY}'."
+    fatal "PHP-FPM ${failed} did not work, so Apache runs PHP ${PREVIOUS_FPM_VERSION} through PHP-FPM again, and the php command is ${PREVIOUS_FPM_VERSION}. ${sites} PHP ${failed} stays installed. Fix the cause shown above, then run: sudo switch-php ${failed}"
+}
+
 finish_fpm_switch() {
     case "$PHP_VERIFY" in
         passed) remove_mod_php_packages ;;
-        failed) roll_back_to_mod_php ;;
+        failed) roll_back ;;
         *)
             if [[ -n "$(installed_mod_php_packages)" ]]; then
                 warn "mod_php stays installed (disabled) until a test page passes through PHP-FPM."
@@ -1527,7 +1565,7 @@ finish_fpm_switch() {
 # Do not hard-fail a mod_php switch if the HTTP check fails; surface a warning
 # instead. A PHP-FPM switch acts on the result.
 if [[ "${ROLL_BACK_NOW:-false}" == "true" ]]; then
-    roll_back_to_mod_php
+    roll_back
 fi
 verify_php_working || true
 if [[ "$WEB_HANDLER" == "fpm" ]] && is_apache_installed; then
