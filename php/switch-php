@@ -997,6 +997,10 @@ CARRIED_APP_POOLS=()
 SET_ASIDE_APP_POOLS=()
 # App pool confs sync_app_pool_confs switched on that were off before.
 NEWLY_ENABLED_APP_CONFS=()
+# App pool confs this run keeps off: a retry without them did not pass, so
+# they were not shown to be the cause, and a rollback must not switch them
+# on again.
+KEEP_OFF_APP_CONFS=()
 # PHP versions that ensure_fpm_config_valid gave a carried pool back to.
 RETURNED_APP_POOL_VERSIONS=()
 # What a failed PHP-FPM start means for Apache, for the error message.
@@ -1082,6 +1086,10 @@ fpm_config_test() {
     tmp=$(mktemp -d) || return 1
     mkdir "${tmp}/pool.d"
     sed "s#^[[:space:]]*include[[:space:]]*=[[:space:]]*/etc/php/${version}/fpm/pool\.d/.*#include=${tmp}/pool.d/*.conf#" "$main" >"${tmp}/php-fpm.conf"
+    # An include line in another form: replace every include, as before.
+    if ! grep -qF "include=${tmp}/pool.d/" "${tmp}/php-fpm.conf"; then
+        sed "s#^[[:space:]]*include[[:space:]]*=.*#include=${tmp}/pool.d/*.conf#" "$main" >"${tmp}/php-fpm.conf"
+    fi
     cp -- "$@" "${tmp}/pool.d/" || rc=1
     if ((rc == 0)); then
         "$bin" -t -y "${tmp}/php-fpm.conf" >/dev/null 2>&1 || rc=1
@@ -1546,6 +1554,10 @@ sync_app_pool_confs() {
         conf="/etc/apache2/conf-available/${APP_POOL_CONF_PREFIX}${name}.conf"
         pool="/etc/php/${version}/fpm/pool.d/${APP_POOL_PREFIX}${name}.conf"
         [[ -e "$conf" || -L "$conf" ]] || continue
+        if [[ " ${KEEP_OFF_APP_CONFS[*]} " == *" ${name} "* ]]; then
+            a2disconf -q "${APP_POOL_CONF_PREFIX}${name}" >/dev/null 2>&1 || true
+            continue
+        fi
         was_on=false
         [[ -e "/etc/apache2/conf-enabled/${APP_POOL_CONF_PREFIX}${name}.conf" ]] && was_on=true
         if ! app_file_is_safe "$conf" || ! app_file_is_safe "$pool"; then
@@ -1598,10 +1610,10 @@ sync_app_pool_confs() {
 # A failed test page after this run switched on app pool confs: switch them
 # off and test again before going back to another PHP or handler. When the
 # sites pass without them, they were the cause: each is renamed to
-# .failed.<time>, so the next run does not switch it on again. When the sites
-# still fail, the confs were not the cause and stay as they were before the
-# run (off, not renamed). Succeeds when the sites do not fail without them
-# (passed or inconclusive).
+# .failed.<time>, so the next run does not switch it on again. Otherwise they
+# stay off under their own names for the rest of the run, a rollback
+# included, as they were before it. Succeeds when the sites do not fail
+# without them (passed or inconclusive).
 retry_without_new_app_confs() {
     local name conf failed
     local -a names=()
@@ -1616,7 +1628,13 @@ retry_without_new_app_confs() {
     fi
     restart_apache_safe || true
     verify_php_working || true
-    [[ "$PHP_VERIFY" != "failed" ]] || return 1
+    if [[ "$PHP_VERIFY" != "passed" ]]; then
+        # Not shown to be the cause: they stay off under their own names for
+        # the rest of this run, and the next run tries them again.
+        KEEP_OFF_APP_CONFS+=("${names[@]}")
+        [[ "$PHP_VERIFY" == "failed" ]] && return 1
+        return 0
+    fi
     for name in "${names[@]}"; do
         conf="/etc/apache2/conf-available/${APP_POOL_CONF_PREFIX}${name}.conf"
         failed="${conf}.failed.$(date +%Y%m%d%H%M%S)"
