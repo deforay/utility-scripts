@@ -24,4 +24,6 @@ sudo switch-php 8.4 --mod-php
 
 `--fpm` tests every site Apache serves, before and after the switch. Each site that ran the test page before must run it through PHP-FPM after. Then the `libapache2-mod-php` packages are removed. If any of those sites fails, Apache goes back to mod_php. A site that already failed before the switch is reported but not counted.
 
+Under PHP-FPM, switch-php also sizes the pool from RAM in `/etc/php/<version>/fpm/pool.d/zz-switch-php.conf`. The pool gets 40% of RAM at about 64 MB a request, from 10 to 100 requests at once. It also gives PHP-FPM requests an hour to answer in the Apache config `switch-php-fpm`. Apache's default is 300 seconds, and mod_php has no such limit. Both files are rewritten on each run.
+
 `lamp-setup.sh` accepts the same `--fpm` and `--mod-php` flags and passes them to switch-php.

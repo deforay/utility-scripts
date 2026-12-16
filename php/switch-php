@@ -776,6 +776,9 @@ switch_apache_to_mod_php() {
     # switch-php did.
     if [[ "$disable_fpm" == "yes" ]]; then
         disable_fpm_confs_except ""
+        if [[ -e "/etc/apache2/conf-enabled/${FPM_APACHE_CONF_NAME}.conf" ]]; then
+            a2disconf -q "$FPM_APACHE_CONF_NAME" 2>/dev/null || true
+        fi
     fi
 
     # Enable mpm_prefork FIRST (required for mod_php)
@@ -860,12 +863,92 @@ disable_fpm_confs_except() {
 # Start php<ver>-fpm, then wait for its socket. The Apache conf from the
 # package sends .php files to /run/php/php<ver>-fpm.sock.
 FPM_SOCKET_WAIT=15
+FPM_POOL_TUNING_NAME="zz-switch-php.conf"
+FPM_APACHE_CONF_NAME="switch-php-fpm"
+# How long Apache waits for PHP-FPM to answer, in seconds. mod_php had no such
+# wait, and exports and reports run for minutes. Apache's own default is its
+# Timeout, 300.
+FPM_PROXY_TIMEOUT=3600
+# How long a PHP-FPM reload lets running requests finish, in seconds.
+FPM_RELOAD_GRACE=300
+
+# Size the PHP-FPM pool from RAM. The package's pool allows 5 PHP requests at
+# once, where mod_php's prefork allowed 150 Apache workers, so a few long
+# exports or open live-update pages would hold every worker. A child uses
+# about 64 MB on these apps. The pool gets 40% of RAM, because MySQL takes
+# about half. Written to its own file, read after www.conf, so the package's
+# www.conf stays as shipped and an upgrade of it never asks. Rewritten on each
+# run; edits are replaced.
+#
+# process_control_timeout makes a reload graceful. Left at 0, a reload ends
+# every running request at once (HTTP 503), where Apache's graceful reload
+# under mod_php lets them finish. With it, running requests get that long to
+# finish, and new ones are still served meanwhile.
+tune_fpm_pool() {
+    local version="$1"
+    local pool_dir="/etc/php/${version}/fpm/pool.d"
+    local file="${pool_dir}/${FPM_POOL_TUNING_NAME}"
+    local mem_kb mem_mb max start min_spare max_spare content
+
+    [[ -d "$pool_dir" ]] || return 0
+    mem_kb=$(awk '/^MemTotal:/ {print $2}' /proc/meminfo 2>/dev/null || echo 0)
+    mem_mb=$((mem_kb / 1024))
+    max=$((mem_mb * 40 / 100 / 64))
+    ((max < 10)) && max=10
+    ((max > 100)) && max=100
+    start=$((max / 4))
+    min_spare=$((max / 8))
+    ((min_spare < 2)) && min_spare=2
+    max_spare=$((max / 2))
+    ((start < min_spare)) && start=$min_spare
+
+    content="; Managed by switch-php: sized from ${mem_mb} MB of RAM on each run. Edits are replaced.
+[global]
+process_control_timeout = ${FPM_RELOAD_GRACE}s
+
+[www]
+pm = dynamic
+pm.max_children = ${max}
+pm.start_servers = ${start}
+pm.min_spare_servers = ${min_spare}
+pm.max_spare_servers = ${max_spare}
+pm.max_requests = 1000
+"
+    if [[ -f "$file" ]] && [[ "$(cat "$file")" == "${content%$'\n'}" ]]; then
+        return 0
+    fi
+    printf '%s' "$content" >"$file"
+    chmod 0644 "$file"
+    info "PHP-FPM ${version} pool: up to ${max} PHP requests at once (${mem_mb} MB RAM)."
+}
+
+# Give PHP-FPM requests FPM_PROXY_TIMEOUT. The <Proxy> block names the
+# fcgi://localhost worker the php<ver>-fpm confs hand .php files to, so other
+# proxies on the server keep their own timeout.
+write_fpm_apache_conf() {
+    local file="/etc/apache2/conf-available/${FPM_APACHE_CONF_NAME}.conf"
+    local content="# Managed by switch-php. Edits are replaced.
+# How long Apache waits for PHP-FPM to answer. mod_php had no such wait.
+<IfModule proxy_fcgi_module>
+    <Proxy \"fcgi://localhost/\">
+        ProxySet timeout=${FPM_PROXY_TIMEOUT}
+    </Proxy>
+</IfModule>
+"
+    if [[ ! -f "$file" ]] || [[ "$(cat "$file")" != "${content%$'\n'}" ]]; then
+        printf '%s' "$content" >"$file"
+        chmod 0644 "$file"
+    fi
+    a2enconf -q "$FPM_APACHE_CONF_NAME" >/dev/null || fatal "Failed to enable Apache config ${FPM_APACHE_CONF_NAME}."
+}
+
 ensure_fpm_service() {
     local version="$1"
     local service="php${version}-fpm"
     local socket="/run/php/php${version}-fpm.sock"
     local waited=0
 
+    tune_fpm_pool "$version"
     systemctl enable "$service" >/dev/null 2>&1 || true
     if ! systemctl restart "$service"; then
         systemctl status "$service" --no-pager 2>&1 | tail -n 15 || true
@@ -922,6 +1005,7 @@ switch_apache_to_fpm() {
 
     disable_fpm_confs_except "$version"
     a2enconf "php${version}-fpm" || fatal "Failed to enable Apache config php${version}-fpm."
+    write_fpm_apache_conf
 
     info "Apache sends PHP to PHP-FPM ${version}."
 }
