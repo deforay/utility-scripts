@@ -943,7 +943,107 @@ switch_apache_handler() {
     fi
 }
 
+# --- Site Test Page ---
+
+PHP_TEST_TOKEN="PHP_SWITCH_OK_$$"
+
+# Every site Apache serves, one "port|ServerName|DocumentRoot" per line. Each
+# line takes the three from the same <VirtualHost>, so a request reaches the
+# directory the test file is written to. The default site (/var/www/html, no
+# Host header) comes last.
+site_candidates() {
+    {
+        awk '
+        tolower($1) ~ /^<virtualhost/ {
+            inv = 1; port = 80; name = ""; root = ""
+            if (match($0, /:[0-9]+/)) port = substr($0, RSTART + 1, RLENGTH - 1)
+        }
+        inv && tolower($1) == "servername" { name = $2 }
+        inv && tolower($1) == "documentroot" { root = $2 }
+        tolower($1) ~ /^<\/virtualhost/ {
+            if (root != "") print port "|" name "|" root
+            inv = 0
+        }
+    ' /etc/apache2/sites-enabled/*.conf 2>/dev/null | tr -d '"'
+        echo "80||/var/www/html"
+    } | awk '!seen[$0]++'
+}
+
+# Request a test page from one site. Port 443 sites are requested over HTTPS
+# on 127.0.0.1. Redirects are not followed, so the request never leaves this
+# host. Sets PROBE_RESULT to passed, raw (Apache served the PHP source), 503,
+# other, or skipped (no writable DocumentRoot, or port 443 with no
+# ServerName). Also sets PROBE_URL, PROBE_SITE and PROBE_DETAIL.
+probe_site() {
+    local port name root url status_code response location_header body_file headers_file test_file
+    local -a curl_args=()
+    IFS='|' read -r port name root <<<"$1"
+    root="${root%/}"
+    PROBE_RESULT=skipped PROBE_URL="" PROBE_SITE="${name:-the default site} (web root ${root})" PROBE_DETAIL=""
+    [[ -d "$root" && -w "$root" ]] || return 0
+    if [[ "$port" == "443" ]]; then
+        [[ -n "$name" ]] || return 0
+        url="https://${name}/php-switch-test-$$.php"
+        curl_args=(--resolve "${name}:443:127.0.0.1" --insecure)
+    else
+        url="http://127.0.0.1:${port}/php-switch-test-$$.php"
+        if [[ -n "$name" ]]; then
+            curl_args=(-H "Host: ${name}")
+        fi
+    fi
+
+    # Avoid dotfiles; Apache default security rules often block them.
+    test_file="${root}/php-switch-test-$$.php"
+    echo "<?php echo '${PHP_TEST_TOKEN}'; ?>" >"$test_file"
+    chmod 644 "$test_file"
+    headers_file=$(mktemp)
+    body_file=$(mktemp)
+    status_code=$(curl -s --max-time 8 -o "$body_file" -D "$headers_file" -w '%{http_code}' \
+        "${curl_args[@]}" "$url" 2>/dev/null || true)
+    response=$(head -c 200 "$body_file")
+    location_header=$(grep -i '^Location:' "$headers_file" | tail -1 | cut -d' ' -f2- | tr -d '\r' || true)
+    rm -f "$test_file" "$headers_file" "$body_file"
+
+    PROBE_URL="$url"
+    PROBE_DETAIL="${url} (web root ${root}): HTTP ${status_code}${location_header:+, Location: ${location_header}}"
+    if [[ "$response" == *"$PHP_TEST_TOKEN"* ]]; then
+        PROBE_RESULT=passed
+    elif [[ "$response" == *"<?php"* ]]; then
+        PROBE_RESULT=raw
+    elif [[ "$status_code" == "503" ]]; then
+        PROBE_RESULT=503
+    else
+        PROBE_RESULT=other
+    fi
+}
+
+# The sites that run the test page before Apache changes. A PHP-FPM switch
+# must keep every one of them working. Empty when Apache is not running.
+BASELINE_SITES=()
+record_baseline_sites() {
+    local entry
+    local -a candidates=()
+    systemctl is-active --quiet apache2 || return 0
+    mapfile -t candidates < <(site_candidates)
+    for entry in "${candidates[@]}"; do
+        probe_site "$entry"
+        [[ "$PROBE_RESULT" == "passed" ]] && BASELINE_SITES+=("$entry")
+    done
+    info "Sites that run PHP before the switch: ${#BASELINE_SITES[@]}"
+}
+
+in_baseline() {
+    local entry
+    for entry in "${BASELINE_SITES[@]}"; do
+        [[ "$entry" == "$1" ]] && return 0
+    done
+    return 1
+}
+
 if [[ "$WEB_HANDLER" == "fpm" ]]; then
+    if is_apache_installed; then
+        record_baseline_sites
+    fi
     ensure_fpm_service "$PHP_VERSION"
 fi
 switch_apache_handler "$PHP_VERSION"
@@ -1111,94 +1211,98 @@ verify_php_working() {
         return 1
     fi
 
-    # Test through a site Apache actually serves. Each candidate takes the port,
-    # ServerName and DocumentRoot from the same <VirtualHost>, so the request
-    # reaches the directory the test file is written to. Port 443 sites are
-    # requested over HTTPS on 127.0.0.1. The default site (/var/www/html, no
-    # Host header) is tried last. Redirects are not followed, so the request
-    # never leaves this host; a redirecting site moves on to the next candidate.
-    local -a candidates=()
-    mapfile -t candidates < <(awk '
-        tolower($1) ~ /^<virtualhost/ {
-            inv = 1; port = 80; name = ""; root = ""
-            if (match($0, /:[0-9]+/)) port = substr($0, RSTART + 1, RLENGTH - 1)
-        }
-        inv && tolower($1) == "servername" { name = $2 }
-        inv && tolower($1) == "documentroot" { root = $2 }
-        tolower($1) ~ /^<\/virtualhost/ {
-            if (root != "") print port "|" name "|" root
-            inv = 0
-        }
-    ' /etc/apache2/sites-enabled/*.conf 2>/dev/null | tr -d '"' | awk '!seen[$0]++')
-    candidates+=("80||/var/www/html")
+    # Test through the sites Apache actually serves. Under mod_php the first
+    # site that runs the test page is enough, and at most 6 are tried. Under
+    # PHP-FPM every site is tried, and each one that ran the test page before
+    # the switch must still run it: one PHP handler serves every app on the
+    # server, and any of them can break in its own way.
+    local -a candidates=() passed=() broken=() not_counted=()
+    mapfile -t candidates < <(site_candidates)
 
-    local test_token="PHP_SWITCH_OK_$$" tried=0 last="" saw_503=""
-    local entry port name root test_file url status_code response location_header body_file headers_file
-    local -a curl_args
+    local tried=0 last="" saw_503="" saw_raw="" entry item
+    local fpm=false
+    [[ "$WEB_HANDLER" == "fpm" ]] && fpm=true
 
     info "Running PHP processing verification..."
     sleep 1 # give Apache a moment to finish starting
 
     for entry in "${candidates[@]}"; do
-        IFS='|' read -r port name root <<<"$entry"
-        root="${root%/}"
-        [[ -d "$root" && -w "$root" ]] || continue
-        if [[ "$port" == "443" ]]; then
-            [[ -n "$name" ]] || continue
-            url="https://${name}/php-switch-test-$$.php"
-            curl_args=(--resolve "${name}:443:127.0.0.1" --insecure)
-        else
-            url="http://127.0.0.1:${port}/php-switch-test-$$.php"
-            curl_args=()
-            if [[ -n "$name" ]]; then
-                curl_args=(-H "Host: ${name}")
-            fi
-        fi
+        probe_site "$entry"
+        [[ "$PROBE_RESULT" == "skipped" ]] && continue
         tried=$((tried + 1))
-        [[ $tried -le 6 ]] || break
+        [[ "$fpm" == "true" || $tried -le 6 ]] || break
 
-        # Avoid dotfiles; Apache default security rules often block them.
-        test_file="${root}/php-switch-test-$$.php"
-        echo "<?php echo '${test_token}'; ?>" >"$test_file"
-        chmod 644 "$test_file"
-        headers_file=$(mktemp)
-        body_file=$(mktemp)
-        status_code=$(curl -s --max-time 8 -o "$body_file" -D "$headers_file" -w '%{http_code}' \
-            "${curl_args[@]}" "$url" 2>/dev/null || true)
-        response=$(head -c 200 "$body_file")
-        location_header=$(grep -i '^Location:' "$headers_file" | tail -1 | cut -d' ' -f2- | tr -d '\r' || true)
-        rm -f "$test_file" "$headers_file" "$body_file"
-
-        if [[ "$response" == *"$test_token"* ]]; then
-            PHP_VERIFY=passed
-            info "PHP verification: PASSED - PHP code is being processed correctly (${url}, web root ${root})."
-            return 0
-        elif [[ "$response" == *"<?php"* ]]; then
+        if [[ "$PROBE_RESULT" == "passed" ]]; then
+            if [[ "$fpm" != "true" ]]; then
+                PHP_VERIFY=passed
+                info "PHP verification: PASSED - PHP code is being processed correctly (${PROBE_DETAIL%%: HTTP*})."
+                return 0
+            fi
+            passed+=("$PROBE_SITE")
+            continue
+        elif [[ "$PROBE_RESULT" == "raw" && "$fpm" != "true" ]]; then
             PHP_VERIFY=failed
-            error "PHP verification: FAILED - PHP code is NOT being processed (${url})!"
+            error "PHP verification: FAILED - PHP code is NOT being processed (${PROBE_URL})!"
             error "Apache is serving raw PHP source code instead of executing it."
             error "Possible causes:"
-            if [[ "$WEB_HANDLER" == "fpm" ]]; then
-                error "  1. PHP-FPM config not enabled (check: a2query -c php${PHP_VERSION}-fpm)"
-                error "  2. proxy_fcgi not loaded (check: a2query -m proxy_fcgi)"
-            else
-                error "  1. PHP module not loaded (check: a2query -m | grep php)"
-                error "  2. Missing PHP handler in Apache config"
-                error "  3. MPM module conflict (mod_php requires mpm_prefork)"
-            fi
+            error "  1. PHP module not loaded (check: a2query -m | grep php)"
+            error "  2. Missing PHP handler in Apache config"
+            error "  3. MPM module conflict (mod_php requires mpm_prefork)"
             return 1
-        elif [[ "$status_code" == "503" ]]; then
+        elif [[ "$PROBE_RESULT" == "raw" ]]; then
+            # Under PHP-FPM a site that served raw source before the switch
+            # too is not counted, like any other site that already failed.
+            saw_raw="$PROBE_URL"
+        elif [[ "$PROBE_RESULT" == "503" ]]; then
             # Apache answers 503 when it cannot reach the PHP-FPM socket. A
             # site can also answer 503 itself, so the other sites are still
-            # tried: one pass proves the handler works for all of them.
-            saw_503="$url"
+            # tried.
+            saw_503="$PROBE_URL"
         fi
-        last="${url} (web root ${root}): HTTP ${status_code}${location_header:+, Location: ${location_header}}"
+        last="$PROBE_DETAIL"
+        if [[ "$fpm" == "true" ]]; then
+            if in_baseline "$entry"; then
+                broken+=("$PROBE_DETAIL")
+            else
+                not_counted+=("$PROBE_DETAIL")
+            fi
+        fi
     done
+
+    if [[ "$fpm" == "true" ]]; then
+        for item in "${not_counted[@]}"; do
+            warn "Not counted, it did not run the test page before the switch either: ${item}"
+        done
+        if ((${#broken[@]} > 0)); then
+            PHP_VERIFY=failed
+            error "PHP verification: FAILED - these sites ran PHP before the switch and do not run it through PHP-FPM:"
+            for item in "${broken[@]}"; do
+                error "  ${item}"
+            done
+            error "Check: the Apache error log, and the site's .htaccess for php_value or php_flag lines outside <IfModule>."
+            return 1
+        fi
+        if ((${#passed[@]} > 0)); then
+            PHP_VERIFY=passed
+            info "PHP verification: PASSED - ${#passed[@]} site(s) run PHP through PHP-FPM:"
+            for item in "${passed[@]}"; do
+                info "  ${item}"
+            done
+            return 0
+        fi
+    fi
 
     if [[ $tried -eq 0 ]]; then
         warn "PHP verification skipped: no enabled site has a writable DocumentRoot."
-    elif [[ "$WEB_HANDLER" == "fpm" && -n "$saw_503" ]]; then
+    elif [[ "$fpm" == "true" && -n "$saw_raw" ]]; then
+        PHP_VERIFY=failed
+        error "PHP verification: FAILED - PHP code is NOT being processed (${saw_raw})!"
+        error "Apache is serving raw PHP source code instead of executing it."
+        error "Possible causes:"
+        error "  1. PHP-FPM config not enabled (check: a2query -c php${PHP_VERSION}-fpm)"
+        error "  2. proxy_fcgi not loaded (check: a2query -m proxy_fcgi)"
+        return 1
+    elif [[ "$fpm" == "true" && -n "$saw_503" ]]; then
         PHP_VERIFY=failed
         error "PHP verification: FAILED - Apache could not reach PHP-FPM (${saw_503}: HTTP 503)."
         error "Check: systemctl status php${PHP_VERSION}-fpm, and the Apache error log."
