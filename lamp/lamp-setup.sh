@@ -128,26 +128,13 @@ is_valid_ubuntu() {
     return 0
 }
 
-# Pick the default PHP major.minor for the running OS when the caller didn't
-# pass a version. Ubuntu <=24.04 carries (and packages.sury.org builds) PHP
-# 8.4; Ubuntu 26.04 dropped 8.4 and ships 8.5, so default to 8.5 there. Any
-# explicit version passed on the command line always wins over this.
+# The PHP major.minor to install when the caller didn't pass a version:
+# PHP 8.5 on every supported Ubuntu. PHP 8.4 gets bug fixes only until the end
+# of 2026, and 8.5 until the end of 2027 (security fixes until 2029). Ubuntu
+# 26.04 ships 8.5 itself, and packages.sury.org builds it for 22.04 and 24.04.
+# An explicit version on the command line always wins over this.
 default_php_version_for_os() {
-    local ubuntu_version
-    ubuntu_version=$(lsb_release -rs 2>/dev/null || echo "")
-
-    # Can't detect the release -> stick with the long-standing baseline.
-    if [[ -z "$ubuntu_version" ]]; then
-        echo "8.4"
-        return
-    fi
-
-    # 26.04 and newer no longer provide PHP 8.4; use 8.5.
-    if [[ "$(printf '%s\n' "26.04" "$ubuntu_version" | sort -V | head -n1)" == "26.04" ]]; then
-        echo "8.5"
-    else
-        echo "8.4"
-    fi
+    echo "8.5"
 }
 
 check_dependencies() {
