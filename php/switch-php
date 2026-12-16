@@ -786,6 +786,7 @@ switch_apache_to_mod_php() {
     # switch-php did.
     if [[ "$disable_fpm" == "yes" ]]; then
         disable_fpm_confs_except ""
+        disable_app_pool_confs
         if [[ -e "/etc/apache2/conf-enabled/${FPM_APACHE_CONF_NAME}.conf" ]]; then
             a2disconf -q "$FPM_APACHE_CONF_NAME" 2>/dev/null || true
         fi
@@ -894,11 +895,18 @@ FPM_RELOAD_GRACE=300
 # every running request at once (HTTP 503), where Apache's graceful reload
 # under mod_php lets them finish. With it, running requests get that long to
 # finish, and new ones are still served meanwhile.
+#
+# When the server has app pools (see APP_POOL_PREFIX), they share that budget
+# with the www pool, which then serves only what no app pool claims: www gets
+# one share of the budget, split evenly between it and the app pools, and
+# starts its workers on demand. Each app pool sizes itself; the comment line
+# of the file names the share. There is no global cap (process.max): with
+# one, a busy pool could take every worker and leave the others none.
 tune_fpm_pool() {
     local version="$1"
     local pool_dir="/etc/php/${version}/fpm/pool.d"
     local file="${pool_dir}/${FPM_POOL_TUNING_NAME}"
-    local mem_kb mem_mb max start min_spare max_spare content
+    local mem_kb mem_mb max start min_spare max_spare content www apps share
 
     [[ -d "$pool_dir" ]] || return 0
     mem_kb=$(awk '/^MemTotal:/ {print $2}' /proc/meminfo 2>/dev/null || echo 0)
@@ -912,17 +920,31 @@ tune_fpm_pool() {
     max_spare=$((max / 2))
     ((start < min_spare)) && start=$min_spare
 
-    content="; Managed by switch-php: sized from ${mem_mb} MB of RAM on each run. Edits are replaced.
-[global]
-process_control_timeout = ${FPM_RELOAD_GRACE}s
-
-[www]
-pm = dynamic
+    apps=$(app_pool_names "$version" | grep -c . || true)
+    share=$max
+    if ((apps > 0)); then
+        share=$((max / (apps + 1)))
+        ((share < 2)) && share=2
+        www="pm = ondemand
+pm.max_children = ${share}
+pm.process_idle_timeout = 60s
+pm.max_requests = 1000"
+    else
+        www="pm = dynamic
 pm.max_children = ${max}
 pm.start_servers = ${start}
 pm.min_spare_servers = ${min_spare}
 pm.max_spare_servers = ${max_spare}
-pm.max_requests = 1000
+pm.max_requests = 1000"
+    fi
+
+    content="; Managed by switch-php: sized from ${mem_mb} MB of RAM on each run. Edits are replaced.
+; Budget: ${max} PHP requests at once in all. Share for each pool: ${share}.
+[global]
+process_control_timeout = ${FPM_RELOAD_GRACE}s
+
+[www]
+${www}
 "
     if [[ -f "$file" ]] && [[ "$(cat "$file")" == "${content%$'\n'}" ]]; then
         return 0
@@ -930,6 +952,311 @@ pm.max_requests = 1000
     printf '%s' "$content" >"$file"
     chmod 0644 "$file"
     info "PHP-FPM ${version} pool: up to ${max} PHP requests at once (${mem_mb} MB RAM)."
+}
+
+# --- App pools ---
+#
+# An app on a shared server can run in its own PHP-FPM pool, with its own
+# limits. The app writes two files, and switch-php keeps them working when
+# the PHP version or the handler changes:
+#   /etc/php/<version>/fpm/pool.d/app-<name>.conf    the pool, listening on
+#                                                     /run/php/app-<name>.sock
+#   /etc/apache2/conf-available/fpm-pool-<name>.conf  sends the app's folder
+#                                                     to that socket
+# The socket name has no PHP version in it, so the Apache conf stays the same
+# when the version changes. <name> is lower-case letters, digits and dashes.
+#
+# The Apache conf must name its own proxy worker, fcgi://app-<name>/, with its
+# own timeout:
+#   <IfModule proxy_fcgi_module>
+#       <Proxy "fcgi://app-<name>/">
+#           ProxySet timeout=3600
+#       </Proxy>
+#       <Directory "<web root>">
+#           <FilesMatch ".+\.ph(ar|p|tml)$">
+#               SetHandler "proxy:unix:/run/php/app-<name>.sock|fcgi://app-<name>/"
+#           </FilesMatch>
+#       </Directory>
+#   </IfModule>
+# Apache shares one connection pool per worker name, and the first request
+# after a restart fixes which socket that pool uses. A conf that reuses
+# fcgi://localhost/ (the name the php<version>-fpm conf uses, which
+# switch-php-fpm defines) would send every site using that name to one pool.
+# sync_app_pool_confs does not switch on a conf without its own name, or one
+# that is not limited to one <Directory>.
+APP_POOL_PREFIX="app-"
+APP_POOL_CONF_PREFIX="fpm-pool-"
+APP_POOL_NAME_RE='^[a-z0-9][a-z0-9-]*$'
+# Pools carry_app_pools moved in this run: "<new path><TAB><old path>".
+CARRIED_APP_POOLS=()
+# How long a version change waits for the PHP-FPM it leaves to let go of the
+# app pool sockets. Its reload first lets running requests finish, for up to
+# FPM_RELOAD_GRACE.
+APP_POOL_RELEASE_WAIT=$((FPM_RELOAD_GRACE + 30))
+
+# The app pool names of one PHP version, one per line.
+app_pool_names() {
+    local f name
+    for f in "/etc/php/$1/fpm/pool.d/${APP_POOL_PREFIX}"*.conf; do
+        [[ -f "$f" ]] || continue
+        name=$(basename "$f" .conf)
+        name="${name#"$APP_POOL_PREFIX"}"
+        [[ "$name" =~ $APP_POOL_NAME_RE ]] && printf '%s\n' "$name"
+    done
+    return 0
+}
+
+# An app writes the pool and Apache files, and switch-php acts on them as
+# root. Only a regular file (not a link), owned by root, that no group or
+# other user can write, is used.
+app_file_is_safe() {
+    local f="$1" owner="" mode=""
+    [[ -f "$f" && ! -L "$f" ]] || return 1
+    IFS=' ' read -r owner mode < <(stat -c '%u %a' "$f" 2>/dev/null) || return 1
+    [[ "$owner" == "0" && "$mode" =~ ^[0-7]+$ ]] || return 1
+    (((8#$mode & 8#022) == 0))
+}
+
+# Whether something accepts connections on a unix socket. perl-base is
+# Essential, and IO::Socket::UNIX is part of it.
+unix_socket_answers() {
+    [[ -S "$1" ]] || return 1
+    perl -MIO::Socket::UNIX -e 'exit(IO::Socket::UNIX->new(Peer => $ARGV[0]) ? 0 : 1)' "$1" 2>/dev/null
+}
+
+# wait_for_sockets_released <seconds> <socket>...: succeeds once none of the
+# sockets accepts connections, fails when that takes longer.
+wait_for_sockets_released() {
+    local limit="$1" waited=0 s busy
+    shift
+    while :; do
+        busy=false
+        for s in "$@"; do
+            unix_socket_answers "$s" && busy=true
+        done
+        [[ "$busy" == false ]] && return 0
+        ((waited >= limit)) && return 1
+        sleep 1
+        waited=$((waited + 1))
+    done
+}
+
+# Put the pool files this run moved back where they were. Files only.
+put_back_carried_app_pools() {
+    local entry dest src
+    for entry in "${CARRIED_APP_POOLS[@]}"; do
+        dest="${entry%%$'\t'*}"
+        src="${entry#*$'\t'}"
+        [[ -f "$dest" && ! -e "$src" ]] || continue
+        mv "$dest" "$src"
+    done
+}
+
+# Move every app pool to the PHP-FPM version Apache is about to use, then
+# reload each PHP-FPM they left, and wait until it lets go of their sockets:
+# a PHP-FPM refuses to start on a socket another one still answers on. The
+# reload lets running requests finish first, so the wait can be long. If it
+# runs out, the pools go back and nothing else is changed.
+#
+# With "force" (a rollback, where the PHP-FPM left is the one that failed),
+# the wait is short, and a PHP-FPM that still holds a socket is stopped.
+#
+# When the target already has a pool of that name, the other copy is
+# switched off (renamed to .conf.off.<time>) and kept.
+carry_app_pools() {
+    local target="$1" force="${2:-}" f name ver dest v seen off
+    local -a from=() sockets=()
+    [[ -d "/etc/php/${target}/fpm/pool.d" ]] || return 0
+    for f in /etc/php/*/fpm/pool.d/"${APP_POOL_PREFIX}"*.conf; do
+        [[ -f "$f" ]] || continue
+        ver="${f#/etc/php/}"
+        ver="${ver%%/*}"
+        [[ "$ver" == "$target" ]] && continue
+        name=$(basename "$f" .conf)
+        [[ "${name#"$APP_POOL_PREFIX"}" =~ $APP_POOL_NAME_RE ]] || continue
+        if ! app_file_is_safe "$f"; then
+            warn "Not moving ${f}: an app pool file must be a regular file owned by root that only root can write."
+            continue
+        fi
+        dest="/etc/php/${target}/fpm/pool.d/${name}.conf"
+        if [[ -e "$dest" ]]; then
+            off="${f}.off.$(date +%Y%m%d%H%M%S)"
+            warn "PHP ${target} already has the pool ${name}. The PHP ${ver} copy is switched off: ${off}"
+            mv "$f" "$off"
+        else
+            info "Moving the PHP-FPM pool ${name} from PHP ${ver} to PHP ${target}."
+            mv "$f" "$dest"
+            CARRIED_APP_POOLS+=("${dest}"$'\t'"${f}")
+        fi
+        sockets+=("/run/php/${name}.sock")
+        seen=false
+        for v in "${from[@]}"; do
+            [[ "$v" == "$ver" ]] && seen=true
+        done
+        [[ "$seen" == true ]] || from+=("$ver")
+    done
+    ((${#sockets[@]} > 0)) || return 0
+
+    for ver in "${from[@]}"; do
+        if systemctl is-active --quiet "php${ver}-fpm" 2>/dev/null; then
+            systemctl reload "php${ver}-fpm" 2>/dev/null ||
+                systemctl restart "php${ver}-fpm" 2>/dev/null ||
+                warn "Could not reload php${ver}-fpm after moving its app pools."
+        fi
+    done
+
+    if [[ "$force" == "force" ]]; then
+        if ! wait_for_sockets_released 15 "${sockets[@]}"; then
+            for ver in "${from[@]}"; do
+                warn "Stopping php${ver}-fpm: it still holds the app pool sockets."
+                systemctl stop "php${ver}-fpm" 2>/dev/null || true
+            done
+            wait_for_sockets_released 15 "${sockets[@]}" || true
+        fi
+        return 0
+    fi
+
+    info "Waiting for PHP-FPM $(printf '%s ' "${from[@]}")to finish its running requests and let go of the app pools (up to ${APP_POOL_RELEASE_WAIT}s)..."
+    if ! wait_for_sockets_released "$APP_POOL_RELEASE_WAIT" "${sockets[@]}"; then
+        put_back_carried_app_pools
+        CARRIED_APP_POOLS=()
+        fatal "PHP-FPM $(printf '%s ' "${from[@]}")still had requests running after ${APP_POOL_RELEASE_WAIT}s, so the app pools stay where they were and nothing else was changed. Run switch-php again when the server is quieter."
+    fi
+}
+
+# The PHP-FPM the pools moved to did not start, or did not work. Put the
+# pools back, make the PHP-FPM that took them let go of their sockets (reload
+# it, and stop it if that is not enough), then restart the PHP-FPM they came
+# from.
+restore_carried_app_pools() {
+    local entry dest src ver target=""
+    local -a vers=() sockets=()
+    ((${#CARRIED_APP_POOLS[@]} > 0)) || return 0
+    for entry in "${CARRIED_APP_POOLS[@]}"; do
+        dest="${entry%%$'\t'*}"
+        src="${entry#*$'\t'}"
+        [[ -f "$dest" && ! -e "$src" ]] || continue
+        mv "$dest" "$src"
+        ver="${src#/etc/php/}"
+        vers+=("${ver%%/*}")
+        sockets+=("/run/php/$(basename "$src" .conf).sock")
+        target="${dest#/etc/php/}"
+        target="${target%%/*}"
+    done
+    CARRIED_APP_POOLS=()
+    ((${#vers[@]} > 0)) || return 0
+
+    if [[ -n "$target" ]] && systemctl is-active --quiet "php${target}-fpm" 2>/dev/null; then
+        systemctl reload "php${target}-fpm" 2>/dev/null || true
+        if ! wait_for_sockets_released 15 "${sockets[@]}"; then
+            warn "Stopping php${target}-fpm: it still holds the app pool sockets."
+            systemctl stop "php${target}-fpm" 2>/dev/null || true
+            wait_for_sockets_released 15 "${sockets[@]}" || true
+        fi
+    fi
+    while read -r ver; do
+        [[ -n "$ver" ]] || continue
+        warn "Moved the app pools back to PHP ${ver}."
+        systemctl restart "php${ver}-fpm" 2>/dev/null ||
+            warn "Could not restart php${ver}-fpm. Run: sudo systemctl restart php${ver}-fpm"
+    done < <(printf '%s\n' "${vers[@]}" | sort -u)
+}
+
+# Whether an app pool's Apache conf sends one folder's pages to its own
+# socket, under its own worker name:
+# - every SetHandler, ProxyPass or ProxyPassMatch that names a unix socket is
+#   unix:/run/php/app-<name>.sock|fcgi://app-<name>/, inside a <Directory>
+#   for one folder (not / and no wildcard), and there is at least one;
+# - every fcgi:// URL and every <Proxy> section names fcgi://app-<name>/.
+app_pool_conf_is_scoped() {
+    local conf="$1" name="$2"
+    awk -v want="unix:/run/php/${APP_POOL_PREFIX}${name}.sock|fcgi://${APP_POOL_PREFIX}${name}/" \
+        -v worker="fcgi://${APP_POOL_PREFIX}${name}/" '
+        BEGIN { depth = 0; handlers = 0; bad = 0 }
+        {
+            line = $0
+            sub(/\r$/, "", line)
+            sub(/^[ \t]+/, "", line)
+            low = tolower(line)
+        }
+        low ~ /^<directory[ \t]/ {
+            dir = line
+            sub(/^<[^ \t]+[ \t]+/, "", dir)
+            sub(/>.*$/, "", dir)
+            gsub(/"/, "", dir)
+            sub(/[ \t]+$/, "", dir)
+            if (dir !~ /^\/[^\/]+\/./ || dir ~ /[*?[]/) bad = 1
+            depth++
+            next
+        }
+        low ~ /^<\/directory>/ { if (depth > 0) depth--; next }
+        low ~ /^<proxy[ \t]/ {
+            if (index(line, "\"" worker "\"") == 0) bad = 1
+            next
+        }
+        low ~ /^(sethandler|proxypass|proxypassmatch|proxypassreverse)[ \t]/ {
+            if (index(low, "unix:") > 0) {
+                if (depth == 0 || index(line, want) == 0) bad = 1
+                else handlers++
+            }
+            if (index(low, "fcgi://") > 0 && index(line, worker) == 0) bad = 1
+        }
+        END { exit (bad || handlers == 0) ? 1 : 0 }
+    ' "$conf"
+}
+
+# Switch on the Apache conf of each app pool PHP <version> has, when the conf
+# and the pool file are safe (see app_file_is_safe), the conf is scoped to its
+# own folder and worker (see app_pool_conf_is_scoped), and Apache's config
+# test still passes with it. Every other app pool conf is switched off, and
+# that app's pages go to the www pool. That includes a conf whose pool is
+# gone, which would otherwise answer HTTP 503.
+sync_app_pool_confs() {
+    local version="$1" name conf pool test_before=false
+    apache2ctl -t >/dev/null 2>&1 && test_before=true
+    while read -r name; do
+        [[ -n "$name" ]] || continue
+        conf="/etc/apache2/conf-available/${APP_POOL_CONF_PREFIX}${name}.conf"
+        pool="/etc/php/${version}/fpm/pool.d/${APP_POOL_PREFIX}${name}.conf"
+        [[ -e "$conf" || -L "$conf" ]] || continue
+        if ! app_file_is_safe "$conf" || ! app_file_is_safe "$pool"; then
+            warn "${conf} or ${pool} is a link or can be written by another user than root. Its Apache config is switched off, and that app uses the www pool."
+            a2disconf -q "${APP_POOL_CONF_PREFIX}${name}" 2>/dev/null || true
+            continue
+        fi
+        if ! app_pool_conf_is_scoped "$conf" "$name"; then
+            warn "${conf} must send one folder's pages to its own worker, fcgi://${APP_POOL_PREFIX}${name}/. It is switched off, and that app uses the www pool."
+            a2disconf -q "${APP_POOL_CONF_PREFIX}${name}" 2>/dev/null || true
+            continue
+        fi
+        if ! a2enconf -q "${APP_POOL_CONF_PREFIX}${name}" >/dev/null 2>&1; then
+            warn "Could not enable Apache config ${APP_POOL_CONF_PREFIX}${name}."
+            continue
+        fi
+        if [[ "$test_before" == true ]] && ! apache2ctl -t >/dev/null 2>&1; then
+            warn "${conf} fails Apache's config test. It is switched off, and that app uses the www pool."
+            a2disconf -q "${APP_POOL_CONF_PREFIX}${name}" 2>/dev/null || true
+        fi
+    done < <(app_pool_names "$version")
+    for conf in /etc/apache2/conf-enabled/"${APP_POOL_CONF_PREFIX}"*.conf; do
+        [[ -e "$conf" || -L "$conf" ]] || continue
+        name=$(basename "$conf" .conf)
+        name="${name#"$APP_POOL_CONF_PREFIX"}"
+        if [[ ! -f "/etc/php/${version}/fpm/pool.d/${APP_POOL_PREFIX}${name}.conf" ]]; then
+            warn "The PHP-FPM pool ${APP_POOL_PREFIX}${name} is missing, so its Apache config is switched off and that app uses the www pool."
+            a2disconf -q "${APP_POOL_CONF_PREFIX}${name}" 2>/dev/null || true
+        fi
+    done
+}
+
+# Under mod_php no app pool conf may send pages to PHP-FPM.
+disable_app_pool_confs() {
+    local conf
+    for conf in /etc/apache2/conf-enabled/"${APP_POOL_CONF_PREFIX}"*.conf; do
+        [[ -e "$conf" || -L "$conf" ]] || continue
+        info "Disabling Apache config: $(basename "$conf" .conf)"
+        a2disconf -q "$(basename "$conf" .conf)" 2>/dev/null || true
+    done
 }
 
 # Give PHP-FPM requests FPM_PROXY_TIMEOUT. The <Proxy> block names the
@@ -962,6 +1289,7 @@ ensure_fpm_service() {
     systemctl enable "$service" >/dev/null 2>&1 || true
     if ! systemctl restart "$service"; then
         systemctl status "$service" --no-pager 2>&1 | tail -n 15 || true
+        restore_carried_app_pools
         fatal "PHP-FPM (${service}) did not start. Apache was not changed. Check: journalctl -u ${service} -n 50"
     fi
 
@@ -970,6 +1298,7 @@ ensure_fpm_service() {
         waited=$((waited + 1))
     done
     if [[ ! -S "$socket" ]]; then
+        restore_carried_app_pools
         fatal "PHP-FPM (${service}) is running, but its socket ${socket} is missing after ${FPM_SOCKET_WAIT}s. Apache was not changed. Check the 'listen' line in /etc/php/${version}/fpm/pool.d/www.conf"
     fi
     info "PHP-FPM ${version} is running (${socket})."
@@ -1016,6 +1345,7 @@ switch_apache_to_fpm() {
     disable_fpm_confs_except "$version"
     a2enconf "php${version}-fpm" || fatal "Failed to enable Apache config php${version}-fpm."
     write_fpm_apache_conf
+    sync_app_pool_confs "$version"
 
     info "Apache sends PHP to PHP-FPM ${version}."
 }
@@ -1189,6 +1519,7 @@ if [[ "$WEB_HANDLER" == "fpm" ]]; then
     if is_apache_installed; then
         record_baseline_sites
     fi
+    carry_app_pools "$PHP_VERSION"
     ensure_fpm_service "$PHP_VERSION"
 fi
 switch_apache_handler "$PHP_VERSION"
@@ -1562,9 +1893,11 @@ roll_back_to_previous_fpm() {
     local failed="$PHP_VERSION"
     warn "PHP-FPM ${failed} did not pass the test page. Going back to PHP-FPM ${PREVIOUS_FPM_VERSION}..."
     PHP_VERSION="$PREVIOUS_FPM_VERSION"
+    carry_app_pools "$PREVIOUS_FPM_VERSION" force
     ensure_fpm_service "$PREVIOUS_FPM_VERSION"
     disable_fpm_confs_except "$PREVIOUS_FPM_VERSION"
     a2enconf -q "php${PREVIOUS_FPM_VERSION}-fpm" || true
+    sync_app_pool_confs "$PREVIOUS_FPM_VERSION"
     update_alternatives "$PREVIOUS_FPM_VERSION"
     restart_apache_safe || true
     verify_php_working || true
@@ -1607,6 +1940,7 @@ if is_apache_installed; then
     info "Apache runs PHP as: $(current_web_handler)"
     if [[ "$WEB_HANDLER" == "fpm" ]]; then
         info "Apache PHP-FPM config: $(a2query -c 2>/dev/null | grep -oE '^php[0-9.]+-fpm' || echo 'None')"
+        info "App pools: $(app_pool_names "$PHP_VERSION" | tr '\n' ' ' | sed 's/ $//' | grep . || echo 'none')"
     else
         info "Apache Module: $(a2query -m | grep 'php' || echo 'None')"
     fi
