@@ -993,9 +993,19 @@ probe_site() {
     fi
 
     # Avoid dotfiles; Apache default security rules often block them.
+    # The web root is often writable by the web server user, who could plant
+    # a link at this name. So the file is written as the web root's owner,
+    # never over an existing path, and its mode comes from the umask.
     test_file="${root}/php-switch-test-$$.php"
-    echo "<?php echo '${PHP_TEST_TOKEN}'; ?>" >"$test_file"
-    chmod 644 "$test_file"
+    local owner
+    local -a as_owner=()
+    owner=$(stat -c %U "$root" 2>/dev/null || echo root)
+    [[ "$owner" == "root" ]] || as_owner=(runuser -u "$owner" --)
+    if ! "${as_owner[@]}" bash -c 'umask 022; set -C; printf "%s\n" "$1" >"$2"' _ \
+        "<?php echo '${PHP_TEST_TOKEN}'; ?>" "$test_file" 2>/dev/null; then
+        PROBE_DETAIL="${test_file}: could not create the test file as ${owner}"
+        return 0
+    fi
     headers_file=$(mktemp)
     body_file=$(mktemp)
     status_code=$(curl -s --max-time 8 -o "$body_file" -D "$headers_file" -w '%{http_code}' \
