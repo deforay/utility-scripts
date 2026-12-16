@@ -26,7 +26,7 @@ sudo switch-php 8.5 --mod-php
 
 Under PHP-FPM, switch-php also sizes the pool from RAM in `/etc/php/<version>/fpm/pool.d/zz-switch-php.conf`. The pool gets 40% of RAM at about 64 MB a request, from 10 to 100 requests at once. It also gives PHP-FPM requests an hour to answer in the Apache config `switch-php-fpm`. Apache's default is 300 seconds, and mod_php has no such limit. Both files are rewritten on each run.
 
-When the server has app pools, the budget is split evenly between them and the `www` pool. The `www` pool then gets one share and starts workers only on demand. Each app pool sets its own `pm.max_children`, and the first line of `zz-switch-php.conf` names the share.
+When the server has app pools whose Apache conf is on, the budget is split evenly between them and the `www` pool. The `www` pool then gets one share and starts workers only on demand. Each app pool sets its own `pm.max_children`, and the second line of `zz-switch-php.conf` names the share.
 
 #### App pools
 
@@ -37,7 +37,7 @@ An app on a shared server can run in its own PHP-FPM pool with its own limits. T
 | `/etc/php/<version>/fpm/pool.d/app-<name>.conf` | The pool, listening on `/run/php/app-<name>.sock` |
 | `/etc/apache2/conf-available/fpm-pool-<name>.conf` | Sends the app's web root to that socket |
 
-`<name>` is lower-case letters, digits and dashes. Both files must be regular files, not links, owned by root, that no other user can write. The Apache conf must send one folder's pages, inside a `<Directory>` for that folder, to its own proxy worker name, `fcgi://app-<name>/`:
+`<name>` is lower-case letters, digits and dashes. Both files must be regular files, not links, owned by root, that no other user can write. The pool must listen on `/run/php/app-<name>.sock`, and Apache's user must be able to connect to it. The Apache conf must send one folder's pages, inside a `<Directory>` for that folder, to its own proxy worker name, `fcgi://app-<name>/`:
 
 ```apache
 <IfModule proxy_fcgi_module>
@@ -54,18 +54,30 @@ An app on a shared server can run in its own PHP-FPM pool with its own limits. T
 
 Apache shares one connection pool for each worker name. A conf that reused `fcgi://localhost/` would send every site with that name to the same PHP-FPM pool.
 
+Before PHP-FPM restarts, switch-php renames a pool file out of `*.conf`, so PHP-FPM no longer reads it, when:
+
+- the file is a link, or another user than root can write it, or it has an `include=` line. It becomes `app-<name>.conf.unsafe.<time>`;
+- PHP-FPM rejects it (`php-fpm<version> -t`). It becomes `app-<name>.conf.broken.<time>`.
+
+If PHP-FPM rejects its config without any app pool file, it is not restarted, and switch-php stops with an error.
+
 On each run under PHP-FPM, switch-php switches an app pool conf off, and that app uses the `www` pool, when:
 
 - the conf or its pool file is a link, or another user than root can write it;
-- the conf does not send one folder to its own worker name;
-- the conf fails Apache's config test;
-- the pool file is gone. Until that run, the app's pages get HTTP 503.
+- the conf does not send one folder to its own worker name, has an `Include`, `IncludeOptional` or `Use` line or a line continued with `\`, or its folder holds the `DocumentRoot` of more than one enabled site;
+- the pool does not listen on its socket, or does not answer there for Apache's user;
+- the conf fails Apache's config test. When Apache's config test already fails without it, a conf that was off stays off;
+- the conf's name has characters other than lower-case letters, digits and dashes;
+- the conf or the pool file is gone. Until that run, the app's pages get HTTP 503.
+
+If the sites fail the test page after a run switched an app pool conf on, switch-php switches those confs off and tests again before it goes back to another PHP or to mod_php.
 
 switch-php keeps app pools working:
 
-- Every run moves the app pools of other PHP versions to the version Apache uses. An app cannot stay on another PHP version.
-- A move waits for the old PHP-FPM to finish its running requests and let go of the pool sockets, for up to 330 seconds. If that takes longer, the pools stay where they were, nothing else changes, and switch-php stops with an error.
-- If the new PHP-FPM does not start, the pools move back.
+- Every run under PHP-FPM moves the app pools of other PHP versions to the version Apache uses. An app cannot stay on another PHP version. A run under mod_php does not move them.
+- When two versions have a pool of the same name, the copy of the version Apache used is kept. The other copy is renamed `app-<name>.conf.off.<time>`.
+- A move waits for the old PHP-FPM to finish its running requests and let go of the pool sockets, for up to 330 seconds. If that takes longer, the pools and the renamed copies go back, the old PHP-FPM reads them again, and switch-php stops with an error.
+- If the new PHP-FPM does not start, the pools and the renamed copies go back, and the old PHP-FPM reloads. A reload lets running requests finish.
 - A move to mod_php switches off every app pool conf. A move back to PHP-FPM switches them on again.
 
 `lamp-setup.sh` accepts the same `--fpm` and `--mod-php` flags and passes them to switch-php.
