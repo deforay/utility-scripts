@@ -64,7 +64,7 @@ If PHP-FPM rejects its config without any app pool file, it is not restarted or 
 On each run under PHP-FPM, switch-php switches an app pool conf off, and that app uses the `www` pool, when:
 
 - the conf or its pool file is a link, or another user than root can write it;
-- the conf does not send one folder to its own worker name, names a `proxy:` handler or `unix:` socket in any other directive (such as `AddHandler` or `RewriteRule [H=...]`), has an `Include`, `IncludeOptional` or `Use` line or a line continued with `\`, or its folder holds the `DocumentRoot` of more than one enabled site;
+- the conf does not send one folder to its own worker name, names a `proxy:` handler or `unix:` socket in any other directive (such as `AddHandler` or `RewriteRule [H=...]`), names another `fcgi://` worker (such as `ProxySet fcgi://localhost/`), sends pages to any other proxy URL, has a `<ProxyMatch>` section or a `${...}` variable, has an `Include`, `IncludeOptional` or `Use` line or a line continued with `\`, or its folder holds the `DocumentRoot` of more than one enabled site;
 - the pool does not listen on its socket, or does not answer there for Apache's user;
 - the conf fails Apache's config test. When Apache's config test already fails without it, a conf that was off stays off;
 - the conf's name has characters other than lower-case letters, digits and dashes;
@@ -72,14 +72,14 @@ On each run under PHP-FPM, switch-php switches an app pool conf off, and that ap
 
 Apache reads `/etc/apache2/conf-enabled`. An `fpm-pool-<name>.conf` there that is not a link to the same file in `conf-available` is renamed to `.off.<time>`, so Apache no longer reads it.
 
-If the sites fail the test page after a run switched an app pool conf on, switch-php switches those confs off and tests again before it goes back to another PHP or to mod_php. Each such conf is renamed to `fpm-pool-<name>.conf.failed.<time>`, so the next run does not switch it on again.
+If the sites fail the test page after a run switched an app pool conf on, switch-php switches those confs off and tests again before it goes back to another PHP or to mod_php. If the sites then pass, each such conf is renamed to `fpm-pool-<name>.conf.failed.<time>`, so the next run does not switch it on again. If the sites still fail, the confs were not the cause: they stay off, keep their names, and the next run tries them again.
 
 switch-php keeps app pools working:
 
-- Every run under PHP-FPM moves the app pools of other PHP versions to the version Apache uses. An app cannot stay on another PHP version. A run under mod_php does not move them.
+- Every run under PHP-FPM moves the app pools of other PHP versions to the version Apache uses. A pool that the target PHP-FPM rejects stays on the version it came from, and its conf is off. A run under mod_php does not move them.
 - When two versions have a pool of the same name, the copy of the version Apache used is kept. The other copy is renamed `app-<name>.conf.off.<time>`.
-- A move waits for the old PHP-FPM to finish its running requests and let go of the pool sockets, for up to 330 seconds. If that takes longer, the pools and the renamed copies go back, the old PHP-FPM reads them again, and switch-php stops with an error.
-- If the new PHP-FPM does not start, the pools and the renamed copies go back, and the old PHP-FPM reloads. A reload lets running requests finish.
-- A move to mod_php switches off every app pool conf. A move back to PHP-FPM switches them on again.
+- A move waits for the old PHP-FPM to finish its running requests and let go of the pool sockets, for up to 330 seconds. A socket the running target PHP-FPM holds itself is not waited for. If that takes longer, the pools and the renamed copies go back, the old PHP-FPM reads them again, and switch-php stops with an error.
+- If the new PHP-FPM does not start, the pools and the renamed copies go back, and the old PHP-FPM reloads. A reload lets running requests finish. If the PHP-FPM that Apache's `php<version>-fpm` conf names is not running, switch-php starts it.
+- A move to mod_php switches off every app pool conf. A move back to PHP-FPM switches them on again, except a conf renamed to `.failed.<time>`.
 
 `lamp-setup.sh` accepts the same `--fpm` and `--mod-php` flags and passes them to switch-php.
