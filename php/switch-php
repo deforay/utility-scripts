@@ -993,17 +993,27 @@ probe_site() {
     fi
 
     # Avoid dotfiles; Apache default security rules often block them.
-    # The web root is often writable by the web server user, who could plant
-    # a link at this name. So the file is written as the web root's owner,
-    # never over an existing path, and its mode comes from the umask.
+    # Anyone who can write the web root could plant a link at this name, and
+    # a write through it would act with the writer's rights. So root writes
+    # only where just root or the root group can write. Otherwise the file is
+    # written as the web root's owner, or as nobody in the web root's group
+    # when root owns it. The write never replaces an existing path, and the
+    # mode comes from the umask.
     test_file="${root}/php-switch-test-$$.php"
-    local owner
-    local -a as_owner=()
-    owner=$(stat -c %U "$root" 2>/dev/null || echo root)
-    [[ "$owner" == "root" ]] || as_owner=(runuser -u "$owner" --)
-    if ! "${as_owner[@]}" bash -c 'umask 022; set -C; printf "%s\n" "$1" >"$2"' _ \
-        "<?php echo '${PHP_TEST_TOKEN}'; ?>" "$test_file" 2>/dev/null; then
-        PROBE_DETAIL="${test_file}: could not create the test file as ${owner}"
+    local owner group mode writer="root"
+    local -a as_writer=()
+    IFS=' ' read -r owner group mode < <(stat -c '%U %G %a' "$root" 2>/dev/null || echo "root root 0")
+    if [[ "$owner" != "root" ]]; then
+        writer="$owner"
+        as_writer=(runuser -u "$owner" --)
+    elif (((8#$mode & 8#002) != 0)) || { (((8#$mode & 8#020) != 0)) && [[ "$group" != "root" ]]; }; then
+        writer="nobody (group ${group})"
+        as_writer=(runuser -u nobody -g "$group" --)
+    fi
+    if [[ -e "$test_file" || -L "$test_file" ]] ||
+        ! timeout 10 "${as_writer[@]}" bash -c 'umask 022; set -C; printf "%s\n" "$1" >"$2"' _ \
+            "<?php echo '${PHP_TEST_TOKEN}'; ?>" "$test_file" 2>/dev/null; then
+        PROBE_DETAIL="${test_file}: could not create the test file as ${writer}"
         return 0
     fi
     headers_file=$(mktemp)
@@ -1226,7 +1236,7 @@ verify_php_working() {
     # PHP-FPM every site is tried, and each one that ran the test page before
     # the switch must still run it: one PHP handler serves every app on the
     # server, and any of them can break in its own way.
-    local -a candidates=() passed=() broken=() not_counted=()
+    local -a candidates=() passed=() broken=() not_counted=() untested=()
     mapfile -t candidates < <(site_candidates)
 
     local tried=0 last="" saw_503="" saw_raw="" entry item
@@ -1238,7 +1248,12 @@ verify_php_working() {
 
     for entry in "${candidates[@]}"; do
         probe_site "$entry"
-        [[ "$PROBE_RESULT" == "skipped" ]] && continue
+        if [[ "$PROBE_RESULT" == "skipped" ]]; then
+            if [[ "$fpm" == "true" ]] && in_baseline "$entry"; then
+                untested+=("${PROBE_DETAIL:-${PROBE_SITE}: could not be tested}")
+            fi
+            continue
+        fi
         tried=$((tried + 1))
         [[ "$fpm" == "true" || $tried -le 6 ]] || break
 
@@ -1291,6 +1306,15 @@ verify_php_working() {
             done
             error "Check: the Apache error log, and the site's .htaccess for php_value or php_flag lines outside <IfModule>."
             return 1
+        fi
+        if ((${#untested[@]} > 0)); then
+            # Not a PHP failure, so no rollback, but no proof either.
+            PHP_VERIFY=inconclusive
+            warn "PHP verification: INCONCLUSIVE - these sites ran PHP before the switch and could not be tested after it:"
+            for item in "${untested[@]}"; do
+                warn "  ${item}"
+            done
+            return 0
         fi
         if ((${#passed[@]} > 0)); then
             PHP_VERIFY=passed
