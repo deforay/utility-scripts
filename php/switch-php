@@ -947,6 +947,36 @@ switch_apache_handler() {
 
 PHP_TEST_TOKEN="PHP_SWITCH_OK_$$"
 
+# Create or remove the site test file inside one web root:
+#   test_file_op create|remove <dir> <device> <inode> <name> [content]
+# Runs the command in WRITER_CMD first (runuser to drop root, or nothing).
+# The directory is entered once and must still be the device and inode
+# recorded when the writer was chosen, so a path swapped after that check is
+# refused. The file is created with O_CREAT|O_EXCL|O_NOFOLLOW: an existing
+# name, a link, a fifo or a device at that name is never opened, whatever
+# permission bits or ACLs the directory has. perl-base is Essential on
+# Debian and Ubuntu, so perl is always there.
+WRITER_CMD=()
+test_file_op() {
+    timeout 10 "${WRITER_CMD[@]}" perl -e '
+        use strict;
+        use Fcntl qw(O_WRONLY O_CREAT O_EXCL O_NOFOLLOW);
+        my ($op, $dir, $dev, $ino, $name, $body) = @ARGV;
+        exit 1 if $name =~ m{/};
+        chdir $dir or exit 1;
+        my @st = stat "." or exit 1;
+        exit 1 unless $st[0] == $dev && $st[1] == $ino;
+        if ($op eq "remove") {
+            unlink $name;
+            exit 0;
+        }
+        umask 022;
+        sysopen(my $fh, $name, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0644) or exit 1;
+        print {$fh} $body or exit 1;
+        close $fh or exit 1;
+    ' "$@" 2>/dev/null
+}
+
 # Every site Apache serves, one "port|ServerName|DocumentRoot" per line. Each
 # line takes the three from the same <VirtualHost>, so a request reaches the
 # directory the test file is written to. The default site (/var/www/html, no
@@ -993,26 +1023,26 @@ probe_site() {
     fi
 
     # Avoid dotfiles; Apache default security rules often block them.
-    # Anyone who can write the web root could plant a link at this name, and
-    # a write through it would act with the writer's rights. So root writes
-    # only where just root or the root group can write. Otherwise the file is
-    # written as the web root's owner, or as nobody in the web root's group
-    # when root owns it. The write never replaces an existing path, and the
-    # mode comes from the umask.
-    test_file="${root}/php-switch-test-$$.php"
-    local owner group mode writer="root"
-    local -a as_writer=()
-    IFS=' ' read -r owner group mode < <(stat -c '%U %G %a' "$root" 2>/dev/null || echo "root root 0")
+    # The file is written with the least rights that can write it: the web
+    # root's owner, or nobody in the web root's group when root owns it and
+    # that group or everyone can write. Root writes only where the mode bits
+    # let nobody else write. Whoever writes, test_file_op never follows a
+    # link or opens an existing path, so a link planted by someone an ACL
+    # lets write here cannot redirect the write.
+    local test_name="php-switch-test-$$.php"
+    test_file="${root}/${test_name}"
+    local owner group mode dev ino writer="root"
+    WRITER_CMD=()
+    IFS=' ' read -r owner group mode dev ino < <(stat -L -c '%U %G %a %d %i' "$root" 2>/dev/null || echo "root root 0 0 0")
     if [[ "$owner" != "root" ]]; then
         writer="$owner"
-        as_writer=(runuser -u "$owner" --)
+        WRITER_CMD=(runuser -u "$owner" --)
     elif (((8#$mode & 8#002) != 0)) || { (((8#$mode & 8#020) != 0)) && [[ "$group" != "root" ]]; }; then
         writer="nobody (group ${group})"
-        as_writer=(runuser -u nobody -g "$group" --)
+        WRITER_CMD=(runuser -u nobody -g "$group" --)
     fi
-    if [[ -e "$test_file" || -L "$test_file" ]] ||
-        ! timeout 10 "${as_writer[@]}" bash -c 'umask 022; set -C; printf "%s\n" "$1" >"$2"' _ \
-            "<?php echo '${PHP_TEST_TOKEN}'; ?>" "$test_file" 2>/dev/null; then
+    if [[ "$ino" == "0" ]] ||
+        ! test_file_op create "$root" "$dev" "$ino" "$test_name" "<?php echo '${PHP_TEST_TOKEN}'; ?>"$'\n'; then
         PROBE_DETAIL="${test_file}: could not create the test file as ${writer}"
         return 0
     fi
@@ -1022,7 +1052,8 @@ probe_site() {
         "${curl_args[@]}" "$url" 2>/dev/null || true)
     response=$(head -c 200 "$body_file")
     location_header=$(grep -i '^Location:' "$headers_file" | tail -1 | cut -d' ' -f2- | tr -d '\r' || true)
-    rm -f "$test_file" "$headers_file" "$body_file"
+    test_file_op remove "$root" "$dev" "$ino" "$test_name" || true
+    rm -f "$headers_file" "$body_file"
 
     PROBE_URL="$url"
     PROBE_DETAIL="${url} (web root ${root}): HTTP ${status_code}${location_header:+, Location: ${location_header}}"
