@@ -57,20 +57,22 @@ Apache shares one connection pool for each worker name. A conf that reused `fcgi
 Before PHP-FPM restarts, switch-php renames a pool file out of `*.conf`, so PHP-FPM no longer reads it, when:
 
 - the file is a link, or another user than root can write it, or it has an `include=` line. It becomes `app-<name>.conf.unsafe.<time>`;
-- PHP-FPM rejects it (`php-fpm<version> -t`). It becomes `app-<name>.conf.broken.<time>`.
+- PHP-FPM rejects it (`php-fpm<version> -t`). It becomes `app-<name>.conf.broken.<time>`. A pool that the run is moving to another version goes back to the version it came from instead.
 
-If PHP-FPM rejects its config without any app pool file, it is not restarted, and switch-php stops with an error.
+If PHP-FPM rejects its config without any app pool file, it is not restarted or reloaded, and switch-php stops with an error. The tests run on a copy of the config, so no live file changes until the answer is known.
 
 On each run under PHP-FPM, switch-php switches an app pool conf off, and that app uses the `www` pool, when:
 
 - the conf or its pool file is a link, or another user than root can write it;
-- the conf does not send one folder to its own worker name, has an `Include`, `IncludeOptional` or `Use` line or a line continued with `\`, or its folder holds the `DocumentRoot` of more than one enabled site;
+- the conf does not send one folder to its own worker name, names a `proxy:` handler or `unix:` socket in any other directive (such as `AddHandler` or `RewriteRule [H=...]`), has an `Include`, `IncludeOptional` or `Use` line or a line continued with `\`, or its folder holds the `DocumentRoot` of more than one enabled site;
 - the pool does not listen on its socket, or does not answer there for Apache's user;
 - the conf fails Apache's config test. When Apache's config test already fails without it, a conf that was off stays off;
 - the conf's name has characters other than lower-case letters, digits and dashes;
 - the conf or the pool file is gone. Until that run, the app's pages get HTTP 503.
 
-If the sites fail the test page after a run switched an app pool conf on, switch-php switches those confs off and tests again before it goes back to another PHP or to mod_php.
+Apache reads `/etc/apache2/conf-enabled`. An `fpm-pool-<name>.conf` there that is not a link to the same file in `conf-available` is renamed to `.off.<time>`, so Apache no longer reads it.
+
+If the sites fail the test page after a run switched an app pool conf on, switch-php switches those confs off and tests again before it goes back to another PHP or to mod_php. Each such conf is renamed to `fpm-pool-<name>.conf.failed.<time>`, so the next run does not switch it on again.
 
 switch-php keeps app pools working:
 
