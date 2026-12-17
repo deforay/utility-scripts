@@ -339,7 +339,7 @@ use_sury_repo() {
 
 # Fix any broken/half-configured packages before we start installing
 fix_broken_packages() {
-    if dpkg --audit 2>/dev/null | grep -q .; then
+    if [[ -n "$(dpkg --audit 2>/dev/null)" ]]; then
         warn "Broken packages detected. Attempting to fix..."
         # Stop any failed php-fpm services that block dpkg configure
         for fpm_service in /lib/systemd/system/php*-fpm.service; do
@@ -446,6 +446,20 @@ install_php_packages() {
     else
         info "Skipping optional extensions (redis, apcu, memcached)..."
     fi
+
+    # Drop packages this PHP version does not have, such as php8.5-opcache:
+    # from PHP 8.5 OPcache is built in. One missing name fails the whole batch
+    # install and forces the slow one-by-one fallback.
+    local -a available_extensions=()
+    local pkg
+    for pkg in "${extensions_to_install[@]}"; do
+        if is_package_available "$pkg"; then
+            available_extensions+=("$pkg")
+        else
+            info "Skipping $pkg: not available for PHP $version."
+        fi
+    done
+    extensions_to_install=("${available_extensions[@]}")
 
     info "Installing PHP extensions..."
     # Try batch install first for speed
