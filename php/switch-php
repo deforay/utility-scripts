@@ -2322,12 +2322,68 @@ roll_back_to_previous_fpm() {
     fatal "PHP-FPM ${failed} did not work, so Apache runs PHP ${PREVIOUS_FPM_VERSION} through PHP-FPM again, and the php command is ${PREVIOUS_FPM_VERSION}. ${sites} PHP ${failed} stays installed. Fix the cause shown above, then run: sudo switch-php ${failed}"
 }
 
+# Every address a PHP-FPM version listens on: its default socket and each
+# pool's listen line. A bare port is written as :<port>, as a URL holds it.
+fpm_listen_addresses() {
+    local ver="$1" addr
+    printf '/run/php/php%s-fpm.sock\n' "$ver"
+    while IFS= read -r addr; do
+        [[ "$addr" =~ ^[0-9]+$ ]] && addr=":${addr}"
+        [[ -n "$addr" ]] && printf '%s\n' "$addr"
+    done < <(grep -hsE '^[[:space:]]*listen[[:space:]]*=' "/etc/php/${ver}/fpm/pool.d/"*.conf |
+        sed -E 's/^[[:space:]]*listen[[:space:]]*=[[:space:]]*//; s/[[:space:]]*(;.*)?$//')
+}
+
+# Whether an enabled web server config sends PHP to this PHP-FPM version.
+# Missing a site here would stop the PHP it runs on, so any mention counts.
+# The generic /run/php/php-fpm.sock counts when it points at this version.
+fpm_version_in_use() {
+    local ver="$1" addr file dirs=(/etc/apache2/sites-enabled /etc/apache2/conf-enabled
+        /etc/nginx/sites-enabled /etc/nginx/conf.d)
+    # Every file Apache loads, which includes vhosts pulled in from elsewhere.
+    while IFS= read -r file; do
+        [[ -f "$file" ]] && dirs+=("$file")
+    done < <(apache2ctl -t -D DUMP_INCLUDES 2>/dev/null | sed -nE 's/^[[:space:]]*\([^)]*\)[[:space:]]+//p')
+    while IFS= read -r addr; do
+        grep -rqsF -- "$addr" "${dirs[@]}" && return 0
+    done < <(fpm_listen_addresses "$ver" | sort -u)
+    [[ "$(readlink -f /run/php/php-fpm.sock 2>/dev/null)" == "/run/php/php${ver}-fpm.sock" ]] &&
+        grep -rqsF -- "/run/php/php-fpm.sock" "${dirs[@]}" && return 0
+    return 1
+}
+
+# Stop and disable each other PHP-FPM version that no site sends PHP to.
+# After a switch, the old one kept running with its own workers and memory,
+# and nothing used it. One that a site still names keeps running. Switching
+# back to a stopped version enables and starts it again (ensure_fpm_service).
+stop_unused_fpm_services() {
+    local keep="$1" unit ver
+    while read -r unit _; do
+        ver="${unit#php}"
+        ver="${ver%-fpm.service}"
+        [[ "$ver" =~ ^[0-9]+\.[0-9]+$ && "$ver" != "$keep" ]] || continue
+        systemctl is-active --quiet "$unit" || systemctl is-enabled --quiet "$unit" || continue
+        if fpm_version_in_use "$ver"; then
+            info "php${ver}-fpm keeps running: a site sends PHP to it."
+            continue
+        fi
+        if systemctl disable --now "$unit" >/dev/null 2>&1; then
+            info "Stopped php${ver}-fpm: no site sends PHP to it. It stays installed. Switching back to PHP ${ver} starts it again."
+        else
+            warn "Could not stop php${ver}-fpm. Run: sudo systemctl disable --now php${ver}-fpm"
+        fi
+    done < <(systemctl list-unit-files 'php*-fpm.service' --no-legend 2>/dev/null)
+}
+
 finish_fpm_switch() {
     if [[ "$PHP_VERIFY" == "failed" ]]; then
         retry_without_new_app_confs || roll_back
     fi
     case "$PHP_VERIFY" in
-        passed) remove_mod_php_packages ;;
+        passed)
+            remove_mod_php_packages
+            stop_unused_fpm_services "$PHP_VERSION"
+            ;;
         *)
             if [[ -n "$(installed_mod_php_packages)" ]]; then
                 warn "mod_php stays installed (disabled) until a test page passes through PHP-FPM."
