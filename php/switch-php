@@ -815,11 +815,11 @@ switch_apache_to_mod_php() {
             info "mpm_prefork module not found, installing apache2 package..."
             run_with_retry apt-get install -y apache2
         fi
-        a2dismod -f mpm_event 2>/dev/null || true
-        a2dismod -f mpm_worker 2>/dev/null || true
-        if ! a2enmod mpm_prefork; then
-            fatal "Failed to enable mpm_prefork. mod_php requires the prefork MPM."
-        fi
+    fi
+    # Runs when prefork is already on too: a server a failed switch left with
+    # another MPM's real file in mods-enabled gets it moved aside.
+    if ! enable_apache_mpm mpm_prefork; then
+        fatal "Failed to enable mpm_prefork. mod_php requires the prefork MPM."
     fi
 
     # Disable all other PHP modules
@@ -869,6 +869,48 @@ switch_apache_to_mod_php() {
     fi
 
     info "Apache PHP module php${version} enabled and verified."
+}
+
+# Real files of an MPM this run disabled, moved aside: "<mods-enabled path>|<backup path>".
+MOVED_MPM_FILES=()
+
+# Disable an Apache MPM. a2dismod removes only symlinks: a real file left in
+# mods-enabled (an MPM conf someone tuned in place) stays, prints an error,
+# and a2dismod still exits 0. Apache then reads that MPM's directives under
+# the new MPM, fails its config test and does not restart. Move such files
+# to a backup folder, so enabling the MPM again in this run puts them back.
+disable_apache_mpm() {
+    local mpm="$1" file dest dir
+    a2dismod -f "$mpm" >/dev/null 2>&1 || true
+    for file in "/etc/apache2/mods-enabled/${mpm}.load" "/etc/apache2/mods-enabled/${mpm}.conf"; do
+        [[ -f "$file" && ! -L "$file" ]] || continue
+        dir="/var/backups/switch-php/mods-enabled-$(date +%Y%m%d-%H%M%S)"
+        mkdir -p "$dir" && chmod 700 /var/backups/switch-php "$dir" 2>/dev/null
+        dest="${dir}/$(basename "$file")"
+        if mv -f "$file" "$dest"; then
+            MOVED_MPM_FILES+=("${file}|${dest}")
+            warn "Moved ${file} to ${dest}: it is a real file, not a link, so a2dismod left it, and Apache cannot start with it under another MPM."
+        else
+            fatal "Could not move ${file}, which keeps ${mpm} settings in Apache. Apache was not restarted. Move it out of /etc/apache2/mods-enabled, then run switch-php again."
+        fi
+    done
+}
+
+# Enable an Apache MPM. Disabling the others goes first, so a2enmod sees no
+# conflict. A file of this MPM that disable_apache_mpm moved in this run goes
+# back in place of the package link.
+enable_apache_mpm() {
+    local mpm="$1" other entry
+    for other in mpm_prefork mpm_worker mpm_event; do
+        [[ "$other" == "$mpm" ]] || disable_apache_mpm "$other"
+    done
+    a2enmod "$mpm" || return 1
+    for entry in "${MOVED_MPM_FILES[@]}"; do
+        [[ "$(basename "${entry%%|*}")" == "${mpm}".* ]] || continue
+        if mv -f "${entry#*|}" "${entry%%|*}"; then
+            info "Put back ${entry%%|*}: ${mpm} is enabled again."
+        fi
+    done
 }
 
 # Disable every enabled php<ver>-fpm conf except php<keep>-fpm. Pass "" to
@@ -1750,10 +1792,10 @@ switch_apache_to_fpm() {
 
     if ! a2query -m mpm_event >/dev/null 2>&1; then
         info "Enabling mpm_event (used with PHP-FPM)..."
-        a2dismod -f mpm_prefork 2>/dev/null || true
-        a2dismod -f mpm_worker 2>/dev/null || true
-        a2enmod mpm_event || fatal "Failed to enable mpm_event."
     fi
+    # Runs when event is already on too: a server a failed switch left with
+    # another MPM's real file in mods-enabled gets it moved aside.
+    enable_apache_mpm mpm_event || fatal "Failed to enable mpm_event."
 
     a2enmod proxy_fcgi setenvif || fatal "Failed to enable the Apache modules proxy_fcgi and setenvif."
 
