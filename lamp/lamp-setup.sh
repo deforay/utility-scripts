@@ -595,39 +595,26 @@ install_apache() {
     fi
 }
 
+# mod_brotli comes with the apache2 package, so there is nothing to install.
 setup_brotli() {
     print info "Setting up Brotli compression..."
 
-    if ! apache2ctl -M | grep -q 'brotli_module'; then
-        if dpkg -l | grep -q '^ii  libapache2-mod-brotli '; then
-            print info "libapache2-mod-brotli already installed"
-        else
-            print info "Installing libapache2-mod-brotli..."
-            log_action "Installing libapache2-mod-brotli..."
-            # Refresh package lists and confirm availability before install
-            apt-get update -y || true
-            if ! apt-cache show libapache2-mod-brotli >/dev/null 2>&1; then
-                print warning "libapache2-mod-brotli not available in current repos. Skipping Brotli setup."
-                log_action "libapache2-mod-brotli not available in current repos. Skipping Brotli setup."
-                return
-            fi
+    if apache2ctl -M 2>/dev/null | grep -q 'brotli_module'; then
+        print info "Brotli module is already enabled."
+        return 0
+    fi
 
-            apt-get install -y libapache2-mod-brotli || {
-                print warning "Failed to install libapache2-mod-brotli. Continuing without Brotli support..."
-                log_action "Failed to install libapache2-mod-brotli. Continuing without Brotli support..."
-                return
-            }
-        fi
-
-        print info "Enabling Brotli module..."
-        a2enmod brotli
+    if a2enmod brotli >/dev/null 2>&1 && apache2ctl -t >/dev/null 2>&1; then
+        print info "Enabled Apache module: brotli"
+        log_action "Enabled Apache module: brotli"
         service apache2 restart || {
             print error "Failed to restart Apache after enabling Brotli. Exiting..."
             exit 1
         }
     else
-        print info "Brotli module is already installed and enabled."
-        log_action "Brotli module is already installed and enabled."
+        a2dismod -f brotli >/dev/null 2>&1 || true
+        print warning "Could not enable the Brotli module. Continuing without it."
+        log_action "Could not enable the Brotli module. Continuing without it."
     fi
 }
 
